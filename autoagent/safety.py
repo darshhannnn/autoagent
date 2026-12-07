@@ -167,6 +167,8 @@ class ShellCheckResult:
 
 
 _CHAIN_SPLIT_RE = re.compile(r"\s*(?:&&|\|\||;|\|)\s*")
+_PYTHON_INLINE_RE = re.compile(r"(?i)^(?:python3?(?:\.exe)?)\s+(?:[^\s]+\s+)*-c(?:\s|$|['\"])")
+_PYTHON_CMD_RE = re.compile(r"(?i)^(?:python3?(?:\.exe)?)\s+(.+)$")
 _WINDOWS_ABS_PATH_RE = re.compile(r"(?:^|[\s\"'=])([A-Za-z]:[\\/][^\s\"']*)")
 _UNIX_ABS_PATH_RE = re.compile(r"(?:^|[\s\"'=])(/(?:etc|usr|bin|sbin|var|root|home|tmp|dev|proc|sys)\b[^\s\"']*)")
 _TRAVERSAL_RE = re.compile(r"(?:^|[\s\"'=/\\])\.\.(?:[/\\]|$|\s|\"|')")
@@ -279,10 +281,72 @@ class SafetyPolicy:
                 return True
         return False
 
+    def _check_python_shell_segment(self, segment: str) -> ShellCheckResult | None:
+        """Block inline `python -c`/`python3 -c` and enforce workspace-local script paths."""
+        seg = segment.strip()
+        if _PYTHON_INLINE_RE.match(seg):
+            return ShellCheckResult(
+                decision="deny",
+                reason="Inline 'python -c' / 'python3 -c' is blocked in run_shell; write a script inside workspace/ or use python_exec",
+            )
+        m = _PYTHON_CMD_RE.match(seg)
+        if not m:
+            return None
+        rest = m.group(1).strip()
+        # Extract first non-flag token (skipping flags like -u, -B, -m <mod>, -W <arg>)
+        import shlex
+
+        try:
+            tokens = shlex.split(rest, posix=False)
+        except ValueError:
+            tokens = rest.split()
+        i = 0
+        while i < len(tokens):
+            tok = tokens[i].strip("\"'")
+            if tok in ("-m", "-W", "-X"):
+                # -m module execution (e.g. python -m pytest) is not a script file path
+                if tok == "-m":
+                    return None
+                i += 2
+                continue
+            if tok.startswith("-"):
+                if tok.startswith("-c"):
+                    return ShellCheckResult(
+                        decision="deny",
+                        reason="Inline 'python -c' / 'python3 -c' is blocked in run_shell; write a script inside workspace/ or use python_exec",
+                    )
+                i += 1
+                continue
+            # First positional argument is the script file path -> must resolve inside workspace/
+            try:
+                resolved = self.resolve_workspace_path(tok)
+            except SecurityError as exc:
+                return ShellCheckResult(
+                    decision="deny",
+                    reason=f"Python scripts executed via run_shell must be files inside workspace/: {exc}",
+                )
+            if not resolved.exists() or not resolved.is_file():
+                # Still enforce workspace boundary; let python report FileNotFoundError if relative inside workspace,
+                # unless it's a directory or invalid target
+                if resolved.exists() and resolved.is_dir():
+                    return ShellCheckResult(
+                        decision="deny",
+                        reason=f"Python script target '{tok}' is a directory, not a file inside workspace/",
+                    )
+            return None
+        return None
+
     def check_shell_command(self, command: str) -> ShellCheckResult:
         cmd = command.strip()
         if not cmd:
             return ShellCheckResult(decision="deny", reason="Empty shell command")
+
+        # 0. Block inline `python -c`/`python3 -c` and scripts outside workspace/ across all segments
+        segments = _CHAIN_SPLIT_RE.split(cmd)
+        for seg in segments:
+            py_check = self._check_python_shell_segment(seg)
+            if py_check is not None:
+                return py_check
 
         # 1. Explicit denylist patterns always require approval
         for rx in self.denylist_res:
@@ -297,7 +361,6 @@ class SafetyPolicy:
             return ShellCheckResult(decision="require_approval", reason=outside_reason)
 
         # 3. Every chained segment must match the allowlist to run without approval
-        segments = _CHAIN_SPLIT_RE.split(cmd)
         for seg in segments:
             if not self._is_segment_allowlisted(seg):
                 return ShellCheckResult(
@@ -308,13 +371,17 @@ class SafetyPolicy:
         return ShellCheckResult(decision="allow", reason="Command matches shell allowlist within workspace")
 
     def check_python_code(self, code: str) -> ShellCheckResult:
-        """Check python_exec code for destructive operations or paths outside workspace."""
+        """Check inline Python code for destructive operations or paths outside workspace."""
         destructive_patterns = [
             (r"shutil\.rmtree\s*\(", "Python code invokes shutil.rmtree"),
-            (r"os\.system\s*\([^)]*(rm\s|del\s|rmdir|format|shutdown)", "Python code invokes destructive os.system"),
-            (r"subprocess\.(run|Popen|call|check_output)\s*\([^)]*(rm\s|del\s|rmdir|git\s+push)", "Python code spawns destructive subprocess"),
+            (r"\bos\.(remove|unlink|rmdir|removedirs)\s*\(", "Python code invokes destructive os file deletion"),
+            (r"\.unlink\s*\(", "Python code invokes Path.unlink file deletion"),
+            (r"os\.system\s*\([^)]*(rm\s|del\s|rmdir|format|shutdown|remove-item)", "Python code invokes destructive os.system"),
+            (r"subprocess\.(run|Popen|call|check_output)\s*\([^)]*(rm\s|del\s|rmdir|git\s+push|remove-item)", "Python code spawns destructive subprocess"),
         ]
         for pattern, reason in destructive_patterns:
             if re.search(pattern, code, re.IGNORECASE):
                 return ShellCheckResult(decision="require_approval", reason=reason)
+        if outside_reason := self._references_outside_workspace(code):
+            return ShellCheckResult(decision="require_approval", reason=f"Python code: {outside_reason}")
         return ShellCheckResult(decision="allow", reason="Python code passed static safety checks")

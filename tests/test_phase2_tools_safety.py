@@ -189,7 +189,7 @@ def test_shell_safety_allowlist_and_rm_rf_requires_approval(env):
 
 
 def test_python_exec_success_and_timeout(env):
-    _, ws, _, _, reg, ctx, _ = env
+    _, ws, _, _, reg, ctx, approvals_seen = env
     r = reg.execute("python_exec", {"code": "print(6 * 7)"}, ctx)
     assert r.success
     assert "42" in r.output
@@ -197,6 +197,47 @@ def test_python_exec_success_and_timeout(env):
     r = reg.execute("python_exec", {"code": "import time; time.sleep(5)", "timeout": 1}, ctx)
     assert not r.success
     assert "timed out" in r.error.lower()
+
+    # Destructive inline python in python_exec triggers approval and does not run when denied
+    before = len(approvals_seen)
+    r_rm = reg.execute("python_exec", {"code": "import shutil; shutil.rmtree('sub')"}, ctx)
+    assert not r_rm.success
+    assert "Approval required" in r_rm.error
+    assert len(approvals_seen) == before + 1
+
+    # Outside-workspace path in python_exec also triggers approval
+    before = len(approvals_seen)
+    r_out = reg.execute("python_exec", {"code": "open('../outside.txt').read()"}, ctx)
+    assert not r_out.success
+    assert "Approval required" in r_out.error
+    assert len(approvals_seen) == before + 1
+
+
+def test_run_shell_blocks_python_inline_and_outside_scripts(env):
+    _, ws, _, _, reg, ctx, _ = env
+    (ws / "ok.py").write_text("print('WORKSPACE_OK')\n", encoding="utf-8")
+
+    # Running a valid script inside workspace/ succeeds
+    r_ok = reg.execute("run_shell", {"command": "python ok.py"}, ctx)
+    assert r_ok.success
+    assert "WORKSPACE_OK" in r_ok.output
+
+    # Inline python -c / python3 -c are hard-blocked in run_shell
+    for cmd in (
+        'python -c "import shutil; shutil.rmtree(\'x\')"',
+        'python3 -c "print(123)"',
+        'python -u -c "print(123)"',
+        'echo hi && python -c "print(1)"',
+    ):
+        r = reg.execute("run_shell", {"command": cmd}, ctx)
+        assert not r.success
+        assert "Blocked" in r.error and "-c" in r.error
+
+    # Running a Python script outside workspace/ is blocked
+    for bad_script in ("python ../escape.py", "python C:\\Windows\\Temp\\outside.py"):
+        r = reg.execute("run_shell", {"command": bad_script}, ctx)
+        assert not r.success
+        assert "Blocked" in r.error
 
 
 def test_budget_tracker_and_loop_detector():
