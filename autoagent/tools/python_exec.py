@@ -8,6 +8,7 @@ import sys
 import tempfile
 from pathlib import Path
 
+from autoagent.safety import build_scrubbed_env
 from autoagent.schemas import ToolResult
 from autoagent.tools import ToolContext, tool
 
@@ -33,8 +34,7 @@ def python_exec(code: str, timeout: int | None = None, ctx: ToolContext | None =
             )
 
     effective_timeout = float(timeout) if timeout is not None else ctx.config.safety.python_timeout_seconds
-    env = os.environ.copy()
-    env["PYTHONIOENCODING"] = "utf-8"
+    env = build_scrubbed_env(Path(sys.executable).resolve().parent)
 
     tmp_path: Path | None = None
     try:
@@ -49,7 +49,7 @@ def python_exec(code: str, timeout: int | None = None, ctx: ToolContext | None =
 
         proc = subprocess.run(
             [sys.executable, str(tmp_path)],
-            cwd=str(ctx.workspace_root),
+            cwd=str(ctx.workspace_root.resolve()),
             env=env,
             capture_output=True,
             text=True,

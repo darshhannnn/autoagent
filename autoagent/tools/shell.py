@@ -7,6 +7,7 @@ import subprocess
 import sys
 from pathlib import Path
 
+from autoagent.safety import build_scrubbed_env
 from autoagent.schemas import ToolResult
 from autoagent.tools import ToolContext, tool
 
@@ -36,16 +37,13 @@ def run_shell(command: str, timeout: int | None = None, ctx: ToolContext | None 
             )
 
     effective_timeout = float(timeout) if timeout is not None else ctx.config.safety.shell_timeout_seconds
-    env = os.environ.copy()
-    venv_bin = str(Path(sys.executable).resolve().parent)
-    env["PATH"] = venv_bin + os.pathsep + env.get("PATH", "")
-    env["PYTHONIOENCODING"] = "utf-8"
+    env = build_scrubbed_env(Path(sys.executable).resolve().parent)
 
     try:
         proc = subprocess.run(
             command,
             shell=True,
-            cwd=str(ctx.workspace_root),
+            cwd=str(ctx.workspace_root.resolve()),
             env=env,
             capture_output=True,
             text=True,

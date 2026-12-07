@@ -240,6 +240,40 @@ def test_run_shell_blocks_python_inline_and_outside_scripts(env):
         assert "Blocked" in r.error
 
 
+def test_subprocesses_run_with_scrubbed_env_and_workspace_cwd(env, monkeypatch: pytest.MonkeyPatch):
+    _, ws, _, _, reg, ctx, _ = env
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "secret-tg-token")
+    monkeypatch.setenv("TELEGRAM_CHAT_ID", "123456789")
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-secret-key")
+    monkeypatch.setenv("CUSTOM_SECRET_TOKEN", "should-not-leak")
+
+    # 1. python_exec sees workspace cwd and NO secret env vars
+    code = (
+        "import os, pathlib\n"
+        "print('CWD=' + str(pathlib.Path.cwd().resolve()))\n"
+        "for k in ('TELEGRAM_BOT_TOKEN', 'TELEGRAM_CHAT_ID', 'OPENAI_API_KEY', 'CUSTOM_SECRET_TOKEN'):\n"
+        "    print(f'{k}={os.environ.get(k, \"MISSING\")}')\n"
+    )
+    r_py = reg.execute("python_exec", {"code": code}, ctx)
+    assert r_py.success, r_py.error
+    assert str(ws.resolve()).lower() in r_py.output.lower()
+    assert "TELEGRAM_BOT_TOKEN=MISSING" in r_py.output
+    assert "TELEGRAM_CHAT_ID=MISSING" in r_py.output
+    assert "OPENAI_API_KEY=MISSING" in r_py.output
+    assert "CUSTOM_SECRET_TOKEN=MISSING" in r_py.output
+    assert "secret-tg-token" not in r_py.output
+    assert "sk-secret-key" not in r_py.output
+
+    # 2. run_shell running a workspace script also sees workspace cwd and NO secret env vars
+    (ws / "check_env.py").write_text(code, encoding="utf-8")
+    r_sh = reg.execute("run_shell", {"command": "python check_env.py"}, ctx)
+    assert r_sh.success, r_sh.error
+    assert str(ws.resolve()).lower() in r_sh.output.lower()
+    assert "TELEGRAM_BOT_TOKEN=MISSING" in r_sh.output
+    assert "OPENAI_API_KEY=MISSING" in r_sh.output
+    assert "CUSTOM_SECRET_TOKEN=MISSING" in r_sh.output
+
+
 def test_budget_tracker_and_loop_detector():
     fake_time = [0.0]
     bt = BudgetTracker(max_steps=2, max_time_seconds=10.0, max_tokens=100, clock=lambda: fake_time[0])

@@ -160,6 +160,42 @@ class LoopDetector:
         self._counts.clear()
 
 
+_SCRUBBED_ENV_ALLOWLIST = (
+    "PATH",
+    "SYSTEMROOT",
+    "WINDIR",
+    "COMSPEC",
+    "TEMP",
+    "TMP",
+    "PATHEXT",
+    "SYSTEMDRIVE",
+    "NUMBER_OF_PROCESSORS",
+    "PROCESSOR_ARCHITECTURE",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+    "VIRTUAL_ENV",
+)
+
+
+def build_scrubbed_env(python_bin_dir: Path | None = None) -> dict[str, str]:
+    """Build a minimal allowlisted environment for subprocesses, stripping tokens/API keys/secrets."""
+    clean: dict[str, str] = {}
+    # Match case-insensitively on Windows while preserving canonical uppercase keys
+    current_ci = {k.upper(): v for k, v in os.environ.items()}
+    for key in _SCRUBBED_ENV_ALLOWLIST:
+        if key in current_ci and current_ci[key]:
+            clean[key] = current_ci[key]
+
+    if python_bin_dir is not None:
+        bin_str = str(python_bin_dir.resolve())
+        existing_path = clean.get("PATH", "")
+        clean["PATH"] = f"{bin_str}{os.pathsep}{existing_path}" if existing_path else bin_str
+
+    clean["PYTHONIOENCODING"] = "utf-8"
+    clean["PYTHONUTF8"] = "1"
+    return clean
+
+
 @dataclass
 class ShellCheckResult:
     decision: Literal["allow", "require_approval", "deny"]
