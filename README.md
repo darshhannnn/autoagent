@@ -109,6 +109,20 @@ mcp_servers:
     enabled: true
 ```
 
+## Safety Model & Known Limitations
+
+> **Important:** `autoagent`'s safety layer is **pattern-based and cooperative**, not an OS-level sandbox.
+>
+> - **What is enforced today:**
+>   - File tools (`read_file`, `write_file`, `edit_file`, `list_dir`, `search_files`, `browser_screenshot`) resolve paths strictly inside `workspace/` and reject path traversal.
+>   - `run_shell` checks an allowlist + destructive denylist (`rm`, `del`, `rmdir`, `Remove-Item`, `git push`, package installs, network writes, outside-workspace paths), blocks inline `python -c` / `python3 -c`, and requires Python scripts executed via `run_shell` to be files inside `workspace/`.
+>   - `python_exec` routes inline code through static destructive/outside-workspace pattern checks (`check_python_code`).
+>   - Both `run_shell` and `python_exec` execute with `cwd=workspace/` and a **scrubbed allowlisted environment** (only `PATH`, `SYSTEMROOT`, `TEMP`, and core Python runtime variables — no API keys, tokens, or Telegram credentials are passed through).
+> - **What is NOT guaranteed:**
+>   - Static pattern checks catch accidental mistakes from local models, **not** adversarial or obfuscated code (e.g., `exec(...)`, dynamic imports, `getattr(...)`, or Python scripts opening files outside `workspace/`).
+>   - On an abrupt single-PID daemon crash (without process-tree termination), child subprocesses launched by `run_shell`/`python_exec` are not currently cleaned up automatically via a Windows Job Object.
+>   - **Guidance:** Keep tasks scoped to `workspace/`, do not point `autoagent` at directories you cannot afford to lose, and for true OS-level containment run the daemon under a dedicated low-privilege Windows user or inside WSL/Docker with only `workspace/` mounted.
+
 ## Running Tests
 
 ```powershell
