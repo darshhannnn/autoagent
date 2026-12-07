@@ -1,0 +1,441 @@
+"""Phase 3 tests: Plan -> Act -> Observe -> Verify -> Replan loop, budgets, loop detection, approvals, checkpoints."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from autoagent.agent import AutonomousAgent
+from autoagent.config import AppConfig
+from autoagent.models import ModelRouter
+from autoagent.schemas import ModelResponse, Plan, PlanStep, TaskStatus, ToolCall, VerificationResult
+from autoagent.tools import build_default_registry
+
+
+class ScriptedRouter(ModelRouter):
+    """Deterministic mock router for testing agent loop flows."""
+
+    def __init__(self, config: AppConfig, handlers: dict[str, list[Any]]):
+        # Skip OllamaClient creation
+        self.config = config
+        self.client = None  # type: ignore[assignment]
+        self.audit_callback = None
+        self._handlers = {k: list(v) for k, v in handlers.items()}
+        self.calls: list[tuple[str, Any]] = []
+
+    def chat(self, role: str, messages: list[dict[str, Any]], **kwargs: Any) -> ModelResponse:
+        self.calls.append((role, messages))
+        queue = self._handlers.get(role, [])
+        if not queue:
+            return ModelResponse(model=f"mock-{role}", content="Done.", total_tokens=10)
+        item = queue.pop(0)
+        if callable(item):
+            resp = item(messages)
+        else:
+            resp = item
+        if self.audit_callback:
+            self.audit_callback({"event": "model_call", "role": role, "model": resp.model, "success": True})
+        return resp
+
+    def chat_structured(self, role: str, messages: list[dict[str, Any]], schema: Any, **kwargs: Any):
+        self.calls.append((role, messages))
+        queue = self._handlers.get(role, [])
+        assert queue, f"No scripted structured response left for role '{role}'"
+        item = queue.pop(0)
+        obj = item(messages) if callable(item) else item
+        resp = ModelResponse(model=f"mock-{role}", content=obj.model_dump_json(), total_tokens=20)
+        if self.audit_callback:
+            self.audit_callback({"event": "model_call", "role": role, "model": resp.model, "success": True})
+        return obj, resp
+
+
+def make_config(tmp_path: Path) -> AppConfig:
+    cfg = AppConfig()
+    cfg.workspace.root = str(tmp_path / "workspace")
+    cfg.workspace.data_dir = str(tmp_path / "data")
+    cfg.ensure_dirs()
+    return cfg
+
+
+def test_agent_full_success_and_report(tmp_path: Path):
+    cfg = make_config(tmp_path)
+    plan = Plan(
+        goal="Write greeting.txt",
+        success_criteria=["greeting.txt exists and contains Hello"],
+        steps=[PlanStep(id=1, description="Write greeting.txt", expected_output="greeting.txt written")],
+    )
+    verif = VerificationResult(passed=True, summary="greeting.txt verified on disk")
+
+    router = ScriptedRouter(
+        cfg,
+        {
+            "planner": [plan],
+            "executor": [
+                ModelResponse(
+                    model="mock-exec",
+                    tool_calls=[
+                        ToolCall(
+                            id="c1",
+                            name="write_file",
+                            arguments={"path": "greeting.txt", "content": "Hello autoagent!"},
+                        )
+                    ],
+                    total_tokens=15,
+                ),
+                ModelResponse(model="mock-exec", content="Created greeting.txt.", total_tokens=10),
+            ],
+            "critic": [verif],
+        },
+    )
+
+    agent = AutonomousAgent(cfg, router=router, registry=build_default_registry(cfg, include_extended=False))
+    res = agent.run("Create greeting.txt", task_id="task_ok")
+
+    assert res.status == TaskStatus.DONE
+    assert (cfg.workspace_path / "greeting.txt").read_text(encoding="utf-8") == "Hello autoagent!"
+    assert res.report_path and res.report_path.exists()
+    assert "greeting.txt" in res.report_path.read_text(encoding="utf-8")
+    assert res.steps_taken == 1
+    assert res.replan_count == 0
+
+
+def test_agent_loop_detection_triggers_replan(tmp_path: Path):
+    cfg = make_config(tmp_path)
+    cfg.budgets.loop_detection_threshold = 3
+    plan1 = Plan(
+        goal="Create out.txt",
+        success_criteria=["out.txt exists"],
+        steps=[PlanStep(id=1, description="Read or create out.txt")],
+    )
+    plan2 = Plan(
+        goal="Create out.txt cleanly",
+        success_criteria=["out.txt exists"],
+        steps=[PlanStep(id=1, description="Write out.txt directly")],
+    )
+    verif = VerificationResult(passed=True, summary="out.txt created after replan")
+
+    same_call = ModelResponse(
+        model="mock-exec",
+        tool_calls=[ToolCall(id="loop", name="read_file", arguments={"path": "missing.txt"})],
+        total_tokens=5,
+    )
+    router = ScriptedRouter(
+        cfg,
+        {
+            "planner": [plan1, plan2],
+            "executor": [
+                same_call,
+                same_call,
+                same_call,  # 3rd identical call -> triggers LoopDetectedError -> replan!
+                ModelResponse(
+                    model="mock-exec",
+                    tool_calls=[ToolCall(id="w1", name="write_file", arguments={"path": "out.txt", "content": "ok"})],
+                    total_tokens=5,
+                ),
+                ModelResponse(model="mock-exec", content="Wrote out.txt", total_tokens=5),
+            ],
+            "critic": [verif],
+        },
+    )
+
+    agent = AutonomousAgent(cfg, router=router, registry=build_default_registry(cfg, include_extended=False))
+    res = agent.run("Create out.txt", task_id="task_loop")
+
+    assert res.status == TaskStatus.DONE
+    assert res.replan_count == 1
+    assert (cfg.workspace_path / "out.txt").read_text(encoding="utf-8") == "ok"
+
+
+def test_agent_max_replans_exhausted(tmp_path: Path):
+    cfg = make_config(tmp_path)
+    cfg.budgets.max_replans = 3
+    p = Plan(goal="Test", success_criteria=["Always passes"], steps=[PlanStep(id=1, description="Fail step")])
+
+    router = ScriptedRouter(
+        cfg,
+        {
+            "planner": [p, p, p, p],
+            "executor": [
+                ModelResponse(model="mock-exec", content="STEP_FAILED: nope", total_tokens=5),
+                ModelResponse(model="mock-exec", content="STEP_FAILED: nope", total_tokens=5),
+                ModelResponse(model="mock-exec", content="STEP_FAILED: nope", total_tokens=5),
+                ModelResponse(model="mock-exec", content="STEP_FAILED: nope", total_tokens=5),
+            ],
+        },
+    )
+
+    agent = AutonomousAgent(cfg, router=router, registry=build_default_registry(cfg, include_extended=False))
+    res = agent.run("Impossible task", task_id="task_replan_limit")
+
+    assert res.status == TaskStatus.FAILED
+    assert res.replan_count == 3
+    assert "Max replans" in res.error
+    assert res.report_path and res.report_path.exists()
+
+
+def test_agent_step_budget_stops_cleanly_with_report(tmp_path: Path):
+    cfg = make_config(tmp_path)
+    cfg.budgets.max_steps = 2
+    plan = Plan(
+        goal="Many steps",
+        success_criteria=["Done"],
+        steps=[
+            PlanStep(id=1, description="Step 1"),
+            PlanStep(id=2, description="Step 2"),
+            PlanStep(id=3, description="Step 3"),
+        ],
+    )
+    router = ScriptedRouter(
+        cfg,
+        {
+            "planner": [plan],
+            "executor": [
+                ModelResponse(
+                    model="mock-exec",
+                    tool_calls=[ToolCall(id="t1", name="write_file", arguments={"path": "s1.txt", "content": "1"})],
+                    total_tokens=5,
+                ),
+                ModelResponse(model="mock-exec", content="Step 1 ok", total_tokens=5),
+                ModelResponse(
+                    model="mock-exec",
+                    tool_calls=[ToolCall(id="t2", name="write_file", arguments={"path": "s2.txt", "content": "2"})],
+                    total_tokens=5,
+                ),
+                ModelResponse(model="mock-exec", content="Step 2 ok", total_tokens=5),
+                ModelResponse(
+                    model="mock-exec",
+                    tool_calls=[ToolCall(id="t3", name="write_file", arguments={"path": "s3.txt", "content": "3"})],
+                    total_tokens=5,
+                ),
+            ],
+        },
+    )
+
+    agent = AutonomousAgent(cfg, router=router, registry=build_default_registry(cfg, include_extended=False))
+    res = agent.run("Do 3 steps", task_id="task_budget")
+
+    assert res.status == TaskStatus.FAILED
+    assert "step budget exceeded" in res.error.lower()
+    assert res.steps_taken == 2
+    assert res.report_path and res.report_path.exists()
+    assert "step budget exceeded" in res.report_path.read_text(encoding="utf-8").lower()
+
+
+def test_executor_rejects_unsupported_completion_without_tool_call(tmp_path: Path):
+    """Executor must reject completion claims when no tool call was executed in the step."""
+    cfg = make_config(tmp_path)
+    plan = Plan(
+        goal="Check file",
+        success_criteria=["a.txt exists"],
+        steps=[PlanStep(id=1, description="Create a.txt")],
+    )
+    seen_prompts: list[str] = []
+
+    def check_bounce(messages: list[dict[str, Any]]) -> ModelResponse:
+        seen_prompts.append(str(messages[-1].get("content", "")))
+        return ModelResponse(
+            model="mock-exec",
+            tool_calls=[ToolCall(id="w1", name="write_file", arguments={"path": "a.txt", "content": "real"})],
+            total_tokens=5,
+        )
+
+    router = ScriptedRouter(
+        cfg,
+        {
+            "planner": [plan],
+            "executor": [
+                # 1st response claims done with NO tool call -> must be rejected!
+                ModelResponse(model="mock-exec", content="FINISHED: a.txt already exists.", total_tokens=5),
+                # 2nd response sees rejection and actually calls write_file
+                check_bounce,
+                ModelResponse(model="mock-exec", content="Wrote a.txt.", total_tokens=5),
+            ],
+            "critic": [VerificationResult(passed=True, summary="Verified")],
+        },
+    )
+
+    agent = AutonomousAgent(cfg, router=router, registry=build_default_registry(cfg, include_extended=False))
+    res = agent.run("Create a.txt", task_id="task_no_tool_bounce")
+
+    assert res.status == TaskStatus.DONE
+    assert any("No tool call was made" in p for p in seen_prompts)
+    assert (cfg.workspace_path / "a.txt").read_text(encoding="utf-8") == "real"
+
+
+def test_executor_forces_fallback_after_two_consecutive_edit_failures(tmp_path: Path):
+    """After 2 consecutive edit_file failures on app.py, edit_file is blocked ONLY for app.py in this step (still allowed on other.py) and forces write_file fallback."""
+    cfg = make_config(tmp_path)
+    (cfg.workspace_path / "app.py").write_text("print('old')\n", encoding="utf-8")
+    (cfg.workspace_path / "other.py").write_text("x = 1\n", encoding="utf-8")
+    plan = Plan(
+        goal="Update app.py and other.py",
+        success_criteria=["app.py prints new", "other.py has x = 2"],
+        steps=[PlanStep(id=1, description="Update app.py and other.py")],
+    )
+    tool_error_msgs: list[str] = []
+
+    def capture_and_rewrite(messages: list[dict[str, Any]]) -> ModelResponse:
+        for m in messages:
+            if m.get("role") == "tool" and "disabled for 'app.py'" in str(m.get("content", "")):
+                tool_error_msgs.append(str(m["content"]))
+        return ModelResponse(
+            model="mock-exec",
+            tool_calls=[
+                ToolCall(id="w1", name="write_file", arguments={"path": "app.py", "content": "print('new')\n"})
+            ],
+            total_tokens=5,
+        )
+
+    router = ScriptedRouter(
+        cfg,
+        {
+            "planner": [plan],
+            "executor": [
+                # Failure 1 on app.py
+                ModelResponse(
+                    model="mock-exec",
+                    tool_calls=[
+                        ToolCall(id="e1", name="edit_file", arguments={"path": "app.py", "old_str": "nope1", "new_str": "x"})
+                    ],
+                    total_tokens=5,
+                ),
+                # Failure 2 on app.py -> triggers repeated-failure guard scoped to (edit_file, app.py)
+                ModelResponse(
+                    model="mock-exec",
+                    tool_calls=[
+                        ToolCall(id="e2", name="edit_file", arguments={"path": "app.py", "old_str": "nope2", "new_str": "x"})
+                    ],
+                    total_tokens=5,
+                ),
+                # Attempt edit_file on OTHER file (other.py) -> MUST STILL SUCCEED!
+                ModelResponse(
+                    model="mock-exec",
+                    tool_calls=[
+                        ToolCall(id="e_other", name="edit_file", arguments={"path": "other.py", "old_str": "x = 1", "new_str": "x = 2"})
+                    ],
+                    total_tokens=5,
+                ),
+                # Attempt edit_file on app.py again -> BLOCKED by guard!
+                ModelResponse(
+                    model="mock-exec",
+                    tool_calls=[
+                        ToolCall(id="e3", name="edit_file", arguments={"path": "app.py", "old_str": "nope3", "new_str": "x"})
+                    ],
+                    total_tokens=5,
+                ),
+                # Switch to write_file for app.py -> succeeds!
+                capture_and_rewrite,
+                ModelResponse(model="mock-exec", content="Updated other.py and rewrote app.py.", total_tokens=5),
+            ],
+            "critic": [VerificationResult(passed=True, summary="Both files updated")],
+        },
+    )
+
+    events: list[tuple[str, dict[str, Any]]] = []
+    agent = AutonomousAgent(
+        cfg,
+        router=router,
+        registry=build_default_registry(cfg, include_extended=False),
+        on_event=lambda et, d: events.append((et, d)),
+    )
+    res = agent.run("Update app.py and other.py", task_id="task_fallback_guard")
+
+    assert res.status == TaskStatus.DONE
+    assert (cfg.workspace_path / "app.py").read_text(encoding="utf-8") == "print('new')\n"
+    assert (cfg.workspace_path / "other.py").read_text(encoding="utf-8") == "x = 2\n"
+    assert len(tool_error_msgs) == 1
+    assert any(et == "tool_fallback_forced" and d.get("tool") == "edit_file" and d.get("path") == "app.py" for et, d in events)
+
+
+def test_agent_rm_rf_triggers_approval_and_blocks_without_approval(tmp_path: Path):
+    cfg = make_config(tmp_path)
+    victim = cfg.workspace_path / "keep.txt"
+    victim.write_text("safe", encoding="utf-8")
+
+    plan = Plan(
+        goal="Clean files",
+        success_criteria=["Done"],
+        steps=[PlanStep(id=1, description="Run rm -rf keep.txt")],
+    )
+    router = ScriptedRouter(
+        cfg,
+        {
+            "planner": [plan],
+            "executor": [
+                ModelResponse(
+                    model="mock-exec",
+                    tool_calls=[ToolCall(id="rm1", name="run_shell", arguments={"command": "rm -rf keep.txt"})],
+                    total_tokens=10,
+                )
+            ],
+        },
+    )
+    approvals: list[tuple[str, str, str]] = []
+
+    def deny(action_type: str, detail: str, reason: str) -> bool:
+        approvals.append((action_type, detail, reason))
+        return False
+
+    agent = AutonomousAgent(
+        cfg,
+        router=router,
+        registry=build_default_registry(cfg, include_extended=False),
+        approval_callback=deny,
+    )
+    res = agent.run("Run rm -rf keep.txt", task_id="task_rm")
+
+    assert res.status == TaskStatus.FAILED
+    assert len(approvals) == 1
+    assert "rm -rf" in approvals[0][1]
+    assert victim.exists()
+
+
+def test_agent_resumes_from_checkpoint(tmp_path: Path):
+    cfg = make_config(tmp_path)
+    plan = Plan(
+        goal="Two step task",
+        success_criteria=["both files exist"],
+        steps=[
+            PlanStep(id=1, description="Create a.txt"),
+            PlanStep(id=2, description="Create b.txt"),
+        ],
+    )
+    (cfg.workspace_path / "a.txt").write_text("A", encoding="utf-8")
+    checkpoint = {
+        "plan_json": plan.model_dump_json(),
+        "current_step_index": 1,
+        "step_results": [{"step_index": 0, "step_id": 1, "description": "Create a.txt", "status": "done", "summary": "ok"}],
+        "steps_taken": 1,
+        "tokens_used": 25,
+        "elapsed_seconds": 1.2,
+        "replan_count": 0,
+        "files_changed": ["a.txt"],
+    }
+
+    router = ScriptedRouter(
+        cfg,
+        {
+            "planner": [],  # Planner must NOT be called again on resume!
+            "executor": [
+                ModelResponse(
+                    model="mock-exec",
+                    tool_calls=[ToolCall(id="b1", name="write_file", arguments={"path": "b.txt", "content": "B"})],
+                    total_tokens=10,
+                ),
+                ModelResponse(model="mock-exec", content="Created b.txt", total_tokens=10),
+            ],
+            "critic": [VerificationResult(passed=True, summary="Both a.txt and b.txt exist")],
+        },
+    )
+
+    agent = AutonomousAgent(cfg, router=router, registry=build_default_registry(cfg, include_extended=False))
+    res = agent.run("Two step task", task_id="task_resume", checkpoint=checkpoint)
+
+    assert res.status == TaskStatus.DONE
+    assert (cfg.workspace_path / "b.txt").read_text(encoding="utf-8") == "B"
+    assert not any(role == "planner" for role, _ in router.calls)
+    assert res.steps_taken == 2
+    assert res.report_path and "Resumed from checkpoint at step index 1" in res.report_path.read_text(encoding="utf-8")

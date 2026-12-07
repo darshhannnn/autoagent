@@ -1,0 +1,392 @@
+"""Step executor driving native Ollama tool calling with budget, loop, evidence, and failure-fallback guards."""
+
+from __future__ import annotations
+
+import logging
+from dataclasses import dataclass, field
+from typing import Any
+
+from autoagent.models import ModelRouter, strip_thinking
+from autoagent.safety import BudgetExceededError, BudgetTracker, LoopDetectedError, LoopDetector
+from autoagent.schemas import Plan, PlanStep
+from autoagent.tools import ToolContext, ToolRegistry
+
+logger = logging.getLogger(__name__)
+
+_EXECUTOR_SYSTEM = """You are the Executor for autoagent, an autonomous AI agent running inside a sandboxed workspace directory on Windows.
+
+Rules:
+- Use the provided tools via native tool calling to complete the assigned step.
+- All file paths are relative to the sandboxed workspace directory. Never attempt path traversal outside the workspace.
+- NEVER fabricate tool outputs or claim a step is finished without calling tools to perform and verify it.
+- Python packages: Use Python standard library modules or packages installed in the active environment. If a required third-party package is missing (ModuleNotFoundError), either use standard-library/installed alternatives or install it via `run_shell` (which goes through the approval gate).
+- For writing or fixing non-trivial Python scripts, you may call `delegate_to_coder` or rewrite the full file cleanly with `write_file`.
+- To run a workspace script, use `run_shell` (e.g., `python script.py`).
+- When the step is completely done and verified via tool outputs, respond with a concise plain-text summary of what you did and observed (no tool calls).
+- If the step cannot be completed after trying, start your response with `STEP_FAILED:` and explain why.
+"""
+
+
+@dataclass
+class StepExecutionOutcome:
+    step_id: int
+    description: str
+    success: bool
+    summary: str = ""
+    error: str = ""
+    tool_calls: list[dict[str, Any]] = field(default_factory=list)
+    tokens_used: int = 0
+    loop_detected: bool = False
+    budget_exceeded: bool = False
+    approval_denied: bool = False
+
+
+def _extract_target_path(arguments: dict[str, Any]) -> str:
+    """Extract a normalized path key from tool arguments for repeated-failure tracking."""
+    if not isinstance(arguments, dict):
+        return ""
+    for key in ("path", "file_path", "filename"):
+        val = arguments.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip().replace("\\", "/")
+    tfiles = arguments.get("target_files")
+    if isinstance(tfiles, list) and tfiles:
+        return ",".join(str(x).strip().replace("\\", "/") for x in tfiles)
+    return ""
+
+
+class Executor:
+    """Executes individual PlanSteps using the 'executor' model role and registered tools."""
+
+    def __init__(
+        self,
+        router: ModelRouter,
+        registry: ToolRegistry,
+        context_manager: Any | None = None,
+        max_turns_per_step: int = 10,
+        require_tool_call: bool = True,
+        consecutive_failure_threshold: int = 2,
+    ):
+        self.router = router
+        self.registry = registry
+        self.context_manager = context_manager
+        self.max_turns_per_step = max_turns_per_step
+        self.require_tool_call = require_tool_call
+        self.consecutive_failure_threshold = max(2, consecutive_failure_threshold)
+
+    def _format_tool_output(self, tool_name: str, output: str, error: str, success: bool, step_id: int) -> str:
+        text = output if success else f"ERROR: {error}\n{output}".strip()
+        if self.context_manager is not None:
+            return self.context_manager.process_tool_output(tool_name, text, step_id=step_id)
+        max_chars = 4000
+        if len(text) > max_chars:
+            return text[:max_chars] + f"\n... [truncated {len(text) - max_chars} chars]"
+        return text
+
+    def execute_step(
+        self,
+        task_prompt: str,
+        plan: Plan,
+        step: PlanStep,
+        prior_results: list[dict[str, Any]],
+        ctx: ToolContext,
+        budget: BudgetTracker,
+        loop_detector: LoopDetector,
+        on_event: Any | None = None,
+    ) -> StepExecutionOutcome:
+        criteria_block = "\n".join(f"- {c}" for c in plan.success_criteria)
+        prior_block = (
+            "\n".join(
+                f"Step {r.get('step_id')}: [{r.get('status')}] {r.get('description')} -> {str(r.get('summary') or r.get('error'))[:400]}"
+                for r in prior_results
+            )
+            if prior_results
+            else "(none yet)"
+        )
+        hint_line = f"\nSuggested Tools: {', '.join(step.tools_hint)}" if step.tools_hint else ""
+        pinned_header = (
+            f"Overall Goal: {plan.goal}\n"
+            f"Original Task: {task_prompt}\n"
+            f"Success Criteria:\n{criteria_block}\n\n"
+            f"Prior Steps:\n{prior_block}\n\n"
+            f"CURRENT STEP ({step.id}): {step.description}\n"
+            f"Expected Output: {step.expected_output or 'Complete the step cleanly.'}{hint_line}"
+        )
+
+        messages: list[dict[str, Any]] = [
+            {"role": "system", "content": _EXECUTOR_SYSTEM},
+            {"role": "user", "content": pinned_header},
+        ]
+
+        all_ollama_tools = self.registry.to_ollama_tools()
+        # Scoped strictly to (tool_name, target_path) and reset on every new step
+        disabled_tool_paths: set[tuple[str, str]] = set()
+        # Tracks consecutive failures of (tool_name, target_path) within this step
+        consecutive_failures: dict[tuple[str, str], int] = {}
+
+        recorded_calls: list[dict[str, Any]] = []
+        step_tokens = 0
+        executed_any_tool = False
+        last_tool_failed = False
+        no_tool_bounces = 0
+        failed_tail_bounces = 0
+
+        for _turn in range(self.max_turns_per_step):
+            try:
+                budget.check()
+            except BudgetExceededError as exc:
+                return StepExecutionOutcome(
+                    step_id=step.id,
+                    description=step.description,
+                    success=False,
+                    error=str(exc),
+                    tool_calls=recorded_calls,
+                    tokens_used=step_tokens,
+                    budget_exceeded=True,
+                )
+
+            if self.context_manager is not None:
+                messages = self.context_manager.maybe_compress(
+                    messages,
+                    plan_summary=pinned_header,
+                    budget=budget,
+                )
+
+            resp = self.router.chat("executor", messages, tools=all_ollama_tools, temperature=0.1)
+            step_tokens += resp.total_tokens
+            budget.record_tokens(resp.total_tokens)
+
+            if resp.tool_calls:
+                assistant_msg: dict[str, Any] = {
+                    "role": "assistant",
+                    "content": resp.content or "",
+                    "tool_calls": [
+                        {
+                            "id": tc.id,
+                            "type": "function",
+                            "function": {"name": tc.name, "arguments": tc.arguments},
+                        }
+                        for tc in resp.tool_calls
+                    ],
+                }
+                messages.append(assistant_msg)
+
+                fallback_directive: str | None = None
+
+                for tc in resp.tool_calls:
+                    try:
+                        budget.check()
+                        budget.record_step()
+                    except BudgetExceededError as exc:
+                        return StepExecutionOutcome(
+                            step_id=step.id,
+                            description=step.description,
+                            success=False,
+                            error=str(exc),
+                            tool_calls=recorded_calls,
+                            tokens_used=step_tokens,
+                            budget_exceeded=True,
+                        )
+
+                    try:
+                        loop_detector.record(tc.name, tc.arguments)
+                    except LoopDetectedError as exc:
+                        return StepExecutionOutcome(
+                            step_id=step.id,
+                            description=step.description,
+                            success=False,
+                            error=str(exc),
+                            tool_calls=recorded_calls,
+                            tokens_used=step_tokens,
+                            loop_detected=True,
+                        )
+
+                    executed_any_tool = True
+                    target_path = _extract_target_path(tc.arguments)
+                    fail_key = (tc.name, target_path)
+
+                    # Enforce (tool_name, target_path)-scoped fallback if disabled after repeated failures
+                    if fail_key in disabled_tool_paths:
+                        fallback_msg = (
+                            f"Tool '{tc.name}' is disabled for '{target_path}' in this step after repeated failures. "
+                            f"Use 'write_file' for a full rewrite or 'delegate_to_coder' for '{target_path}' instead."
+                        )
+                        messages.append({"role": "tool", "name": tc.name, "content": f"ERROR: {fallback_msg}"})
+                        last_tool_failed = True
+                        continue
+
+                    if on_event:
+                        on_event("tool_start", {"step_id": step.id, "tool": tc.name, "arguments": tc.arguments})
+
+                    tool_res = self.registry.execute(tc.name, tc.arguments, ctx)
+                    call_entry = {
+                        "tool": tc.name,
+                        "arguments": tc.arguments,
+                        "success": tool_res.success,
+                        "output": tool_res.output[:500],
+                        "error": tool_res.error,
+                    }
+                    recorded_calls.append(call_entry)
+                    if on_event:
+                        on_event("tool_end", {"step_id": step.id, **call_entry})
+
+                    # Fail safe immediately when approval was required and denied/timed out,
+                    # EXCEPT for denied package installs where the agent can recover with stdlib/installed packages.
+                    if tool_res.metadata.get("approval_required") and not tool_res.metadata.get("approved"):
+                        cmd_str = str(tc.arguments.get("command", "")).lower()
+                        is_pkg_install = tc.name == "run_shell" and any(
+                            tok in cmd_str for tok in ("pip install", "uv pip install", "uv install", "npm install")
+                        )
+                        if not is_pkg_install:
+                            return StepExecutionOutcome(
+                                step_id=step.id,
+                                description=step.description,
+                                success=False,
+                                error=tool_res.error or "Required approval was denied or timed out",
+                                tool_calls=recorded_calls,
+                                tokens_used=step_tokens,
+                                approval_denied=True,
+                            )
+                        last_tool_failed = True
+                        messages.append(
+                            {
+                                "role": "tool",
+                                "name": tc.name,
+                                "content": (
+                                    f"ERROR: {tool_res.error}\n"
+                                    "Package installation was not approved. Do NOT attempt to install packages; "
+                                    "instead solve this using Python standard library modules or packages already installed."
+                                ),
+                            }
+                        )
+                        continue
+
+                    last_tool_failed = not tool_res.success
+
+                    # Track consecutive failures on same (tool, path)
+                    if tool_res.success:
+                        consecutive_failures[fail_key] = 0
+                    elif target_path:
+                        consecutive_failures[fail_key] = consecutive_failures.get(fail_key, 0) + 1
+                        if consecutive_failures[fail_key] >= self.consecutive_failure_threshold:
+                            if tc.name not in ("write_file", "delegate_to_coder"):
+                                disabled_tool_paths.add(fail_key)
+                            fallback_options = ["write_file"]
+                            if self.registry.get("delegate_to_coder") is not None:
+                                fallback_options.append("delegate_to_coder")
+                            fallback_directive = (
+                                f"REPEATED FAILURE GUARD: '{tc.name}' failed {consecutive_failures[fail_key]} "
+                                f"consecutive times on '{target_path}'. '{tc.name}' is now disabled for '{target_path}' "
+                                f"for the rest of this step. Switch immediately to {' or '.join(fallback_options)} "
+                                f"to rewrite '{target_path}' cleanly."
+                            )
+                            if on_event:
+                                on_event(
+                                    "tool_fallback_forced",
+                                    {
+                                        "step_id": step.id,
+                                        "tool": tc.name,
+                                        "path": target_path,
+                                        "failures": consecutive_failures[fail_key],
+                                        "fallback_tools": fallback_options,
+                                    },
+                                )
+
+                    tool_text = self._format_tool_output(
+                        tc.name, tool_res.output, tool_res.error, tool_res.success, step.id
+                    )
+                    messages.append(
+                        {
+                            "role": "tool",
+                            "name": tc.name,
+                            "content": tool_text,
+                        }
+                    )
+
+                if fallback_directive:
+                    messages.append({"role": "user", "content": fallback_directive})
+                continue
+
+            # No tool calls -> check for explicit failure or unsupported completion claim
+            clean = strip_thinking(resp.content).strip()
+            if clean.upper().startswith("STEP_FAILED:"):
+                if not executed_any_tool:
+                    budget.record_step()
+                return StepExecutionOutcome(
+                    step_id=step.id,
+                    description=step.description,
+                    success=False,
+                    error=clean[len("STEP_FAILED:") :].strip() or "Executor reported step failure",
+                    tool_calls=recorded_calls,
+                    tokens_used=step_tokens,
+                )
+
+            # Guard 1: Reject completion claims when ZERO tool calls were made in this step
+            if self.require_tool_call and not executed_any_tool:
+                no_tool_bounces += 1
+                if no_tool_bounces <= 2:
+                    messages.append({"role": "assistant", "content": clean or "(empty response)"})
+                    messages.append(
+                        {
+                            "role": "user",
+                            "content": (
+                                "REJECTED: No tool call was made in this step. Do not claim completion without "
+                                "tool execution and observed evidence. Call the appropriate tool now to perform "
+                                "or verify this step (or reply starting with `STEP_FAILED:` if it cannot be done)."
+                            ),
+                        }
+                    )
+                    continue
+                budget.record_step()
+                return StepExecutionOutcome(
+                    step_id=step.id,
+                    description=step.description,
+                    success=False,
+                    error="Executor claimed step completion without making any tool call",
+                    tool_calls=recorded_calls,
+                    tokens_used=step_tokens,
+                )
+
+            # Guard 2: Reject silent/empty completion right after a failed tool call
+            if last_tool_failed:
+                failed_tail_bounces += 1
+                if failed_tail_bounces <= 1:
+                    messages.append({"role": "assistant", "content": clean or "(empty response)"})
+                    messages.append(
+                        {
+                            "role": "user",
+                            "content": (
+                                "Your last tool call failed. Fix the error and re-run a tool to verify success "
+                                "before finishing this step, or start your response with `STEP_FAILED:`."
+                            ),
+                        }
+                    )
+                    continue
+                return StepExecutionOutcome(
+                    step_id=step.id,
+                    description=step.description,
+                    success=False,
+                    error=f"Step ended after a failed tool call without recovery: {clean or 'no summary'}",
+                    tool_calls=recorded_calls,
+                    tokens_used=step_tokens,
+                )
+
+            if not executed_any_tool:
+                budget.record_step()
+            return StepExecutionOutcome(
+                step_id=step.id,
+                description=step.description,
+                success=True,
+                summary=clean or "Step completed.",
+                tool_calls=recorded_calls,
+                tokens_used=step_tokens,
+            )
+
+        return StepExecutionOutcome(
+            step_id=step.id,
+            description=step.description,
+            success=False,
+            error=f"Step {step.id} did not finish within {self.max_turns_per_step} tool turns",
+            tool_calls=recorded_calls,
+            tokens_used=step_tokens,
+        )

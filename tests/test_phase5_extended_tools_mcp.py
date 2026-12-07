@@ -1,0 +1,203 @@
+"""Phase 5 tests: web_search, fetch_url, browser tools, delegate_to_coder, and real stdio MCP client."""
+
+from __future__ import annotations
+
+import sys
+from pathlib import Path
+from typing import Any
+from unittest.mock import MagicMock
+
+import httpx
+import pytest
+import respx
+
+from autoagent.config import AppConfig, MCPServerConfig
+from autoagent.mcp_client import MCPClientManager
+from autoagent.safety import SafetyPolicy
+from autoagent.schemas import ModelResponse
+from autoagent.tools import ToolContext, ToolRegistry, build_default_registry
+from autoagent.tools import browser as browser_mod
+from autoagent.tools import web as web_mod
+
+
+def make_ctx(tmp_path: Path, router: Any = None) -> ToolContext:
+    ws = tmp_path / "ws"
+    ws.mkdir(exist_ok=True)
+    cfg = AppConfig()
+    cfg.workspace.root = str(ws)
+    cfg.workspace.data_dir = str(tmp_path / "data")
+    return ToolContext(
+        config=cfg,
+        safety=SafetyPolicy(cfg, workspace_root=ws),
+        workspace_root=ws,
+        router=router,
+    )
+
+
+def test_default_registry_includes_all_tools():
+    reg = build_default_registry()
+    names = set(reg.names())
+    expected = {
+        "run_shell",
+        "read_file",
+        "write_file",
+        "edit_file",
+        "list_dir",
+        "search_files",
+        "python_exec",
+        "web_search",
+        "fetch_url",
+        "browser_navigate",
+        "browser_click",
+        "browser_type",
+        "browser_extract_text",
+        "browser_screenshot",
+        "delegate_to_coder",
+    }
+    assert expected.issubset(names)
+
+
+def test_web_search_and_fetch_url(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
+    ctx = make_ctx(tmp_path)
+    reg = build_default_registry()
+
+    class FakeDDGS:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def text(self, query: str, max_results: int = 5):
+            return [
+                {"title": "Python Docs", "href": "https://docs.python.org", "body": "Official Python docs"},
+            ]
+
+    monkeypatch.setattr(web_mod, "DDGS", FakeDDGS)
+    r = reg.execute("web_search", {"query": "python", "max_results": 3}, ctx)
+    assert r.success
+    assert "Python Docs" in r.output
+    assert "https://docs.python.org" in r.output
+
+    with respx.mock:
+        respx.get("https://example.com/article").mock(
+            return_value=httpx.Response(
+                200,
+                headers={"content-type": "text/html"},
+                text="<html><body><article><h1>Hello World</h1><p>This is a meaningful article body for extraction.</p></article></body></html>",
+            )
+        )
+        r2 = reg.execute("fetch_url", {"url": "https://example.com/article"}, ctx)
+        assert r2.success
+        assert "Hello World" in r2.output or "meaningful article" in r2.output
+
+
+def test_browser_tools_mocked_and_sandboxed(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
+    ctx = make_ctx(tmp_path)
+    reg = build_default_registry()
+
+    fake_page = MagicMock()
+    fake_page.url = "https://example.com"
+    fake_page.title.return_value = "Example Domain"
+    fake_page.goto.return_value = MagicMock(status=200)
+    fake_page.locator.return_value.first.inner_text.return_value = "Example visible text"
+
+    def fake_screenshot(path: str, full_page: bool = False):
+        Path(path).write_bytes(b"PNGDATA")
+
+    fake_page.screenshot.side_effect = fake_screenshot
+
+    fake_mgr = MagicMock()
+    fake_mgr.get_page.return_value = fake_page
+    monkeypatch.setattr(browser_mod, "_BROWSER", fake_mgr)
+
+    assert reg.execute("browser_navigate", {"url": "https://example.com"}, ctx).success
+    assert reg.execute("browser_click", {"selector": "a"}, ctx).success
+    assert reg.execute("browser_type", {"selector": "input", "text": "hello", "press_enter": True}, ctx).success
+    txt = reg.execute("browser_extract_text", {"selector": "body"}, ctx)
+    assert txt.success and "Example visible text" in txt.output
+
+    shot = reg.execute("browser_screenshot", {"path": "shots/home.png"}, ctx)
+    assert shot.success
+    assert (ctx.workspace_root / "shots" / "home.png").exists()
+
+    # Path traversal blocked for screenshot
+    bad_shot = reg.execute("browser_screenshot", {"path": "../escape.png"}, ctx)
+    assert not bad_shot.success
+
+
+def test_delegate_to_coder_write_syntax_retry_and_traversal_block(tmp_path: Path):
+    class FakeRouter:
+        def __init__(self, responses: list[str]):
+            self.responses = list(responses)
+            self.calls = 0
+
+        def chat(self, role: str, messages: Any, **kwargs: Any):
+            assert role == "coder"
+            self.calls += 1
+            return ModelResponse(model="qwen2.5-coder:7b", content=self.responses.pop(0), total_tokens=30)
+
+    # 1. Write new file with syntax-error retry on first response
+    router = FakeRouter(
+        [
+            "FILE: calc.py\n```python\ndef add(a, b:\n    return a + b\n```",
+            "FILE: calc.py\n```python\ndef add(a, b):\n    return a + b\n```",
+        ]
+    )
+    ctx = make_ctx(tmp_path, router=router)
+    reg = build_default_registry()
+    res = reg.execute("delegate_to_coder", {"task_description": "Create calc.py", "target_files": ["calc.py"]}, ctx)
+    assert res.success
+    assert router.calls == 2
+    assert "def add(a, b):" in (ctx.workspace_root / "calc.py").read_text(encoding="utf-8")
+
+    # 2. Traversal blocked
+    ctx.router = FakeRouter(["FILE: ../evil.py\n```python\nprint('nope')\n```"])
+    res3 = reg.execute("delegate_to_coder", {"task_description": "Bad"}, ctx)
+    assert not res3.success
+    assert not (ctx.workspace_root.parent / "evil.py").exists()
+
+
+def test_mcp_client_real_stdio_server(tmp_path: Path):
+    """Spawn a real minimal MCP stdio server using FastMCP and verify tool discovery and execution."""
+    server_script = tmp_path / "echo_mcp_server.py"
+    server_script.write_text(
+        """
+try:
+    from mcp.server.mcpserver import MCPServer
+    mcp = MCPServer("demo-echo")
+except ImportError:
+    from mcp.server.fastmcp import FastMCP
+    mcp = FastMCP("demo-echo")
+
+@mcp.tool()
+def reverse_text(text: str) -> str:
+    \"\"\"Reverse a string.\"\"\"
+    return text[::-1]
+
+if __name__ == "__main__":
+    mcp.run(transport="stdio")
+""",
+        encoding="utf-8",
+    )
+
+    cfg = AppConfig()
+    cfg.mcp_servers = {
+        "echo": MCPServerConfig(
+            transport="stdio",
+            command=sys.executable,
+            args=[str(server_script)],
+        )
+    }
+
+    reg = ToolRegistry()
+    ctx = make_ctx(tmp_path)
+    mgr = MCPClientManager(cfg)
+    try:
+        tools = mgr.register_tools(reg)
+        assert "mcp_echo_reverse_text" in tools
+        res = reg.execute("mcp_echo_reverse_text", {"text": "autoagent"}, ctx)
+        assert res.success, f"MCP call failed: {res.error}"
+        assert res.output == "tnegaotua"
+    finally:
+        mgr.close()

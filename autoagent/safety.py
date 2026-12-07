@@ -1,0 +1,320 @@
+"""Safety controls: workspace sandboxing, shell allowlist/denylist, budgets, loop detection, and audit logging."""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import threading
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Literal
+
+from autoagent.config import AppConfig
+from autoagent.schemas import utc_now_iso
+
+
+class SecurityError(Exception):
+    """Raised when an operation violates workspace sandboxing or safety rules."""
+
+
+class ApprovalRequiredError(Exception):
+    """Raised when an action requires approval and was denied or timed out."""
+
+
+class BudgetExceededError(Exception):
+    """Raised when step, time, or token budget is exceeded."""
+
+    def __init__(self, kind: str, detail: str):
+        super().__init__(f"{kind} budget exceeded: {detail}")
+        self.kind = kind
+        self.detail = detail
+
+
+class LoopDetectedError(Exception):
+    """Raised when identical tool calls repeat beyond the threshold."""
+
+    def __init__(self, tool_name: str, arguments: dict[str, Any], count: int):
+        super().__init__(f"Loop detected: tool '{tool_name}' called {count} times with identical arguments")
+        self.tool_name = tool_name
+        self.arguments = arguments
+        self.count = count
+
+
+class AuditLogger:
+    """Thread-safe JSONL audit logger for model calls, tool calls, and safety events."""
+
+    def __init__(self, log_path: Path, task_id: str | None = None):
+        self.log_path = log_path
+        self.task_id = task_id
+        self._lock = threading.Lock()
+        self.log_path.parent.mkdir(parents=True, exist_ok=True)
+
+    def log(self, event: dict[str, Any]) -> None:
+        record = {
+            "ts": utc_now_iso(),
+            **({"task_id": self.task_id} if self.task_id else {}),
+            **event,
+        }
+        line = json.dumps(record, ensure_ascii=False, default=str)
+        with self._lock:
+            with self.log_path.open("a", encoding="utf-8") as f:
+                f.write(line + "\n")
+
+    def read_events(self, limit: int | None = None) -> list[dict[str, Any]]:
+        if not self.log_path.exists():
+            return []
+        with self._lock:
+            lines = self.log_path.read_text(encoding="utf-8").splitlines()
+        if limit is not None:
+            lines = lines[-limit:]
+        events: list[dict[str, Any]] = []
+        for line in lines:
+            if not line.strip():
+                continue
+            try:
+                events.append(json.loads(line))
+            except json.JSONDecodeError:
+                continue
+        return events
+
+
+class BudgetTracker:
+    """Tracks per-task step, time, token, and replan budgets."""
+
+    def __init__(
+        self,
+        max_steps: int,
+        max_time_seconds: float,
+        max_tokens: int,
+        max_replans: int = 3,
+        *,
+        initial_steps: int = 0,
+        initial_tokens: int = 0,
+        initial_elapsed_seconds: float = 0.0,
+        initial_replans: int = 0,
+        clock: Any = time.monotonic,
+    ):
+        self.max_steps = max_steps
+        self.max_time_seconds = max_time_seconds
+        self.max_tokens = max_tokens
+        self.max_replans = max_replans
+
+        self.steps_taken = initial_steps
+        self.tokens_used = initial_tokens
+        self.replan_count = initial_replans
+        self._prior_elapsed = initial_elapsed_seconds
+        self._clock = clock
+        self._started = self._clock()
+
+    @property
+    def elapsed_seconds(self) -> float:
+        return self._prior_elapsed + (self._clock() - self._started)
+
+    def check(self) -> None:
+        if self.steps_taken >= self.max_steps:
+            raise BudgetExceededError("step", f"{self.steps_taken}/{self.max_steps} steps used")
+        if self.elapsed_seconds >= self.max_time_seconds:
+            raise BudgetExceededError(
+                "time", f"{self.elapsed_seconds:.1f}s/{self.max_time_seconds:.1f}s elapsed"
+            )
+        if self.tokens_used >= self.max_tokens:
+            raise BudgetExceededError("token", f"{self.tokens_used}/{self.max_tokens} tokens used")
+
+    def record_step(self) -> None:
+        self.steps_taken += 1
+
+    def record_tokens(self, tokens: int) -> None:
+        if tokens > 0:
+            self.tokens_used += tokens
+
+    def can_replan(self) -> bool:
+        return self.replan_count < self.max_replans
+
+    def record_replan(self) -> None:
+        self.replan_count += 1
+
+
+class LoopDetector:
+    """Detects repeated identical tool calls (tool name + canonical arguments)."""
+
+    def __init__(self, threshold: int = 3):
+        self.threshold = max(2, threshold)
+        self._counts: dict[str, int] = {}
+
+    @staticmethod
+    def _fingerprint(tool_name: str, arguments: dict[str, Any]) -> str:
+        canon = json.dumps(arguments, sort_keys=True, ensure_ascii=False, default=str)
+        return f"{tool_name}::{canon}"
+
+    def record(self, tool_name: str, arguments: dict[str, Any]) -> int:
+        fp = self._fingerprint(tool_name, arguments)
+        count = self._counts.get(fp, 0) + 1
+        self._counts[fp] = count
+        if count >= self.threshold:
+            raise LoopDetectedError(tool_name, arguments, count)
+        return count
+
+    def reset(self) -> None:
+        self._counts.clear()
+
+
+@dataclass
+class ShellCheckResult:
+    decision: Literal["allow", "require_approval", "deny"]
+    reason: str
+
+
+_CHAIN_SPLIT_RE = re.compile(r"\s*(?:&&|\|\||;|\|)\s*")
+_WINDOWS_ABS_PATH_RE = re.compile(r"(?:^|[\s\"'=])([A-Za-z]:[\\/][^\s\"']*)")
+_UNIX_ABS_PATH_RE = re.compile(r"(?:^|[\s\"'=])(/(?:etc|usr|bin|sbin|var|root|home|tmp|dev|proc|sys)\b[^\s\"']*)")
+_TRAVERSAL_RE = re.compile(r"(?:^|[\s\"'=/\\])\.\.(?:[/\\]|$|\s|\"|')")
+
+_DEFAULT_ALLOWLIST = [
+    "python",
+    "python3",
+    "pytest",
+    "dir",
+    "ls",
+    "cat",
+    "type",
+    "echo",
+    "pwd",
+    "cd",
+    "mkdir",
+    "md",
+    "head",
+    "tail",
+    "wc",
+    "findstr",
+    "rg",
+    "grep",
+    "sort",
+    "tree",
+    "where",
+    "whoami",
+    "git status",
+    "git diff",
+    "git log",
+    "git branch",
+    "git show",
+]
+
+_DEFAULT_DENYLIST = [
+    r"(?i)\brm\s+-[a-z]*[rf]",
+    r"(?i)\brm\b",
+    r"(?i)\bdel\b",
+    r"(?i)\berase\b",
+    r"(?i)\brmdir\b",
+    r"(?i)\brd\s+/",
+    r"(?i)remove-item",
+    r"(?i)\bformat\b",
+    r"(?i)\bshutdown\b",
+    r"(?i)\brestart-computer\b",
+    r"(?i)\bgit\s+push\b",
+    r"(?i)\bgit\s+reset\s+--hard\b",
+    r"(?i)\bpip\s+install\b",
+    r"(?i)\buv\s+(pip\s+)?install\b",
+    r"(?i)\bnpm\s+install\b",
+    r"(?i)\bwinget\s+install\b",
+    r"(?i)\bchoco\s+install\b",
+    r"(?i)\bcurl\b.*(-X\s*(POST|PUT|DELETE|PATCH)|-d\s|--data)",
+    r"(?i)invoke-webrequest.*-method\s+(post|put|delete|patch)",
+    r"(?i)invoke-restmethod.*-method\s+(post|put|delete|patch)",
+]
+
+
+class SafetyPolicy:
+    """Enforces workspace path sandboxing and shell command allowlist/denylist rules."""
+
+    def __init__(self, config: AppConfig, workspace_root: Path | None = None):
+        self.config = config
+        self.workspace_root = (workspace_root or config.workspace_path).resolve()
+        self.workspace_root.mkdir(parents=True, exist_ok=True)
+
+        allowlist = config.safety.shell_allowlist or _DEFAULT_ALLOWLIST
+        self.allowlist = [a.strip().lower() for a in allowlist if a.strip()]
+
+        denylist = config.safety.shell_denylist_patterns or _DEFAULT_DENYLIST
+        self.denylist_res = [re.compile(p) for p in denylist]
+
+    def resolve_workspace_path(self, path_str: str) -> Path:
+        """Resolve a path inside the sandboxed workspace; raise SecurityError on traversal."""
+        if not path_str or not path_str.strip():
+            return self.workspace_root
+        raw = Path(path_str)
+        candidate = (raw if raw.is_absolute() else (self.workspace_root / raw)).resolve()
+
+        ws_norm = os.path.normcase(str(self.workspace_root))
+        cand_norm = os.path.normcase(str(candidate))
+        if cand_norm != ws_norm and not cand_norm.startswith(ws_norm + os.sep):
+            raise SecurityError(
+                f"Path traversal blocked: '{path_str}' resolves to '{candidate}' outside workspace '{self.workspace_root}'"
+            )
+        return candidate
+
+    def _references_outside_workspace(self, command: str) -> str | None:
+        if _TRAVERSAL_RE.search(command):
+            return "Command contains parent-directory traversal ('..')"
+        if m := _UNIX_ABS_PATH_RE.search(command):
+            return f"Command references system path outside workspace: {m.group(1)}"
+        ws_norm = os.path.normcase(str(self.workspace_root))
+        for m in _WINDOWS_ABS_PATH_RE.finditer(command):
+            path_token = m.group(1)
+            resolved = os.path.normcase(str(Path(path_token).resolve()))
+            if resolved != ws_norm and not resolved.startswith(ws_norm + os.sep):
+                return f"Command references path outside workspace: {path_token}"
+        return None
+
+    def _is_segment_allowlisted(self, segment: str) -> bool:
+        seg = segment.strip().lower()
+        if not seg:
+            return True
+        # Strip leading env var assignments like FOO=bar
+        while re.match(r"^[a-z_][a-z0-9_]*=\S+\s+", seg):
+            seg = re.sub(r"^[a-z_][a-z0-9_]*=\S+\s+", "", seg, count=1)
+        for prefix in self.allowlist:
+            if seg == prefix or seg.startswith(prefix + " ") or seg.startswith(prefix + ".exe "):
+                return True
+        return False
+
+    def check_shell_command(self, command: str) -> ShellCheckResult:
+        cmd = command.strip()
+        if not cmd:
+            return ShellCheckResult(decision="deny", reason="Empty shell command")
+
+        # 1. Explicit denylist patterns always require approval
+        for rx in self.denylist_res:
+            if rx.search(cmd):
+                return ShellCheckResult(
+                    decision="require_approval",
+                    reason=f"Destructive or restricted shell pattern matched ({rx.pattern})",
+                )
+
+        # 2. Outside-workspace references require approval
+        if outside_reason := self._references_outside_workspace(cmd):
+            return ShellCheckResult(decision="require_approval", reason=outside_reason)
+
+        # 3. Every chained segment must match the allowlist to run without approval
+        segments = _CHAIN_SPLIT_RE.split(cmd)
+        for seg in segments:
+            if not self._is_segment_allowlisted(seg):
+                return ShellCheckResult(
+                    decision="require_approval",
+                    reason=f"Command segment not in shell allowlist: '{seg.strip()}'",
+                )
+
+        return ShellCheckResult(decision="allow", reason="Command matches shell allowlist within workspace")
+
+    def check_python_code(self, code: str) -> ShellCheckResult:
+        """Check python_exec code for destructive operations or paths outside workspace."""
+        destructive_patterns = [
+            (r"shutil\.rmtree\s*\(", "Python code invokes shutil.rmtree"),
+            (r"os\.system\s*\([^)]*(rm\s|del\s|rmdir|format|shutdown)", "Python code invokes destructive os.system"),
+            (r"subprocess\.(run|Popen|call|check_output)\s*\([^)]*(rm\s|del\s|rmdir|git\s+push)", "Python code spawns destructive subprocess"),
+        ]
+        for pattern, reason in destructive_patterns:
+            if re.search(pattern, code, re.IGNORECASE):
+                return ShellCheckResult(decision="require_approval", reason=reason)
+        return ShellCheckResult(decision="allow", reason="Python code passed static safety checks")

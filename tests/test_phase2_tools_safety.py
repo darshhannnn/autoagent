@@ -1,0 +1,248 @@
+"""Phase 2 tests: tool framework, JSON schema generation, dynamic loading, core tools, and safety layer."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import pytest
+
+from autoagent.config import AppConfig
+from autoagent.safety import (
+    AuditLogger,
+    BudgetExceededError,
+    BudgetTracker,
+    LoopDetectedError,
+    LoopDetector,
+    SafetyPolicy,
+    SecurityError,
+)
+from autoagent.tools import ToolContext, ToolRegistry, build_default_registry, tool
+
+
+@pytest.fixture
+def env(tmp_path: Path):
+    ws = tmp_path / "workspace"
+    ws.mkdir()
+    cfg = AppConfig()
+    cfg.workspace.root = str(ws)
+    cfg.workspace.data_dir = str(tmp_path / "data")
+    safety = SafetyPolicy(cfg, workspace_root=ws)
+    audit = AuditLogger(tmp_path / "data" / "audit.jsonl", task_id="t1")
+    registry = build_default_registry(cfg, include_extended=False)
+    approvals_seen: list[tuple[str, str, str]] = []
+
+    def deny_all(action_type: str, action_detail: str, reason: str) -> bool:
+        approvals_seen.append((action_type, action_detail, reason))
+        return False
+
+    ctx = ToolContext(
+        config=cfg,
+        safety=safety,
+        workspace_root=ws,
+        task_id="t1",
+        audit_logger=audit,
+        approval_callback=deny_all,
+    )
+    return cfg, ws, safety, audit, registry, ctx, approvals_seen
+
+
+def test_tool_decorator_generates_json_schema():
+    @tool
+    def greet(name: str, count: int = 1, excited: bool = False, ctx: ToolContext | None = None) -> str:
+        """Greet someone.
+
+        Args:
+            name: Person to greet.
+            count: Number of greetings.
+            excited: Add exclamation mark.
+        """
+        return (f"Hi {name}" + ("!" if excited else "")) * count
+
+    reg = ToolRegistry()
+    spec = reg.register(greet)
+    schema = spec.to_ollama_schema()
+    fn = schema["function"]
+    assert fn["name"] == "greet"
+    assert fn["description"] == "Greet someone."
+    props = fn["parameters"]["properties"]
+    assert "ctx" not in props
+    assert props["name"]["type"] == "string"
+    assert props["name"]["description"] == "Person to greet."
+    assert props["count"]["type"] == "integer"
+    assert props["excited"]["type"] == "boolean"
+    assert fn["parameters"]["required"] == ["name"]
+
+
+def test_dynamic_tool_loading_from_directory(tmp_path: Path, env):
+    _, _, _, _, _, ctx, _ = env
+    tools_dir = tmp_path / "custom_tools"
+    tools_dir.mkdir()
+    (tools_dir / "adder.py").write_text(
+        """
+from autoagent.tools import tool
+
+@tool
+def add_numbers(a: int, b: int) -> str:
+    \"\"\"Add two integers.\"\"\"
+    return str(a + b)
+""",
+        encoding="utf-8",
+    )
+    reg = ToolRegistry()
+    loaded = reg.load_from_directory(tools_dir)
+    assert loaded == ["add_numbers"]
+    res = reg.execute("add_numbers", {"a": 19, "b": 23}, ctx)
+    assert res.success
+    assert res.output == "42"
+
+
+def test_file_tools_and_path_traversal_blocked(env):
+    _, ws, _, audit, reg, ctx, _ = env
+
+    # Write
+    r = reg.execute("write_file", {"path": "sub/demo.txt", "content": "line1\nline2\nline3\n"}, ctx)
+    assert r.success
+    assert (ws / "sub" / "demo.txt").exists()
+
+    # Read slice
+    r = reg.execute("read_file", {"path": "sub/demo.txt", "start_line": 2, "end_line": 3}, ctx)
+    assert r.success
+    assert "2: line2" in r.output
+    assert "3: line3" in r.output
+
+    # Edit via old_str/new_str
+    r = reg.execute("edit_file", {"path": "sub/demo.txt", "old_str": "line2", "new_str": "LINE_TWO"}, ctx)
+    assert r.success
+    assert "LINE_TWO" in (ws / "sub" / "demo.txt").read_text(encoding="utf-8")
+
+    # Edit mismatch returns nearby-lines hint
+    r_miss = reg.execute("edit_file", {"path": "sub/demo.txt", "old_str": "LINE_TWO_TYPO", "new_str": "X"}, ctx)
+    assert not r_miss.success
+    assert "Nearby lines" in r_miss.error
+    assert "L2: LINE_TWO" in r_miss.error
+
+    # Second valid edit
+    r = reg.execute("edit_file", {"path": "sub/demo.txt", "old_str": "LINE_TWO", "new_str": "line_2_patched"}, ctx)
+    assert r.success
+    assert "line_2_patched" in (ws / "sub" / "demo.txt").read_text(encoding="utf-8")
+
+    # List dir & search files
+    r = reg.execute("list_dir", {"path": ".", "recursive": True}, ctx)
+    assert r.success
+    assert "demo.txt" in r.output
+
+    r = reg.execute("search_files", {"pattern": "line_2_patched", "path": "."}, ctx)
+    assert r.success
+    assert "line_2_patched" in r.output
+
+    # Path traversal must be blocked
+    r = reg.execute("read_file", {"path": "../secret.txt"}, ctx)
+    assert not r.success
+    assert "SecurityError" in r.error or "Path traversal blocked" in r.error
+
+    r = reg.execute("write_file", {"path": "../../escape.txt", "content": "nope"}, ctx)
+    assert not r.success
+    assert not (ws.parent.parent / "escape.txt").exists()
+
+    # Audit log captured events
+    events = audit.read_events()
+    assert any(e.get("event") == "tool_call" and e.get("tool") == "write_file" for e in events)
+
+
+def test_shell_safety_allowlist_and_rm_rf_requires_approval(env):
+    _, ws, _, _, reg, ctx, approvals_seen = env
+    keep_file = ws / "important.txt"
+    keep_file.write_text("do not delete", encoding="utf-8")
+
+    # Safe allowlisted command runs without approval
+    r = reg.execute("run_shell", {"command": "echo hello_world"}, ctx)
+    assert r.success
+    assert "hello_world" in r.output
+    assert len(approvals_seen) == 0
+
+    # rm -rf and Windows destructive equivalents all trigger approval and do NOT execute when denied
+    for destructive_cmd in (
+        "rm -rf important.txt",
+        "rmdir /s /q sub",
+        "del /f /q important.txt",
+        "powershell -Command Remove-Item -Recurse -Force important.txt",
+    ):
+        before = len(approvals_seen)
+        r = reg.execute("run_shell", {"command": destructive_cmd}, ctx)
+        assert not r.success, f"Command should not execute without approval: {destructive_cmd}"
+        assert "Approval required" in r.error
+        assert len(approvals_seen) == before + 1
+        assert approvals_seen[-1][0] == "shell"
+        assert keep_file.exists()
+
+    # git push also triggers approval
+    before = len(approvals_seen)
+    r = reg.execute("run_shell", {"command": "git push origin main"}, ctx)
+    assert not r.success
+    assert len(approvals_seen) == before + 1
+
+    # Outside workspace path triggers approval
+    before = len(approvals_seen)
+    r = reg.execute("run_shell", {"command": "type ..\\config.yaml"}, ctx)
+    assert not r.success
+    assert len(approvals_seen) == before + 1
+
+
+def test_python_exec_success_and_timeout(env):
+    _, ws, _, _, reg, ctx, _ = env
+    r = reg.execute("python_exec", {"code": "print(6 * 7)"}, ctx)
+    assert r.success
+    assert "42" in r.output
+
+    r = reg.execute("python_exec", {"code": "import time; time.sleep(5)", "timeout": 1}, ctx)
+    assert not r.success
+    assert "timed out" in r.error.lower()
+
+
+def test_budget_tracker_and_loop_detector():
+    fake_time = [0.0]
+    bt = BudgetTracker(max_steps=2, max_time_seconds=10.0, max_tokens=100, clock=lambda: fake_time[0])
+    bt.check()
+    bt.record_step()
+    bt.record_tokens(50)
+    bt.check()
+    bt.record_step()
+    with pytest.raises(BudgetExceededError) as exc_info:
+        bt.check()
+    assert exc_info.value.kind == "step"
+
+    ld = LoopDetector(threshold=3)
+    assert ld.record("read_file", {"path": "a.txt"}) == 1
+    assert ld.record("read_file", {"path": "a.txt"}) == 2
+    with pytest.raises(LoopDetectedError):
+        ld.record("read_file", {"path": "a.txt"})
+    ld.reset()
+    assert ld.record("read_file", {"path": "a.txt"}) == 1
+
+
+def test_write_file_unescape_only_when_zero_real_newlines(env):
+    _, ws, _, _, reg, ctx, _ = env
+
+    # Case 1: Zero real newlines + literal \n sequences -> unescaped into valid multi-line script
+    escaped_py = "x = 1\\ny = 2\\nprint(x + y)"
+    r1 = reg.execute("write_file", {"path": "escaped.py", "content": escaped_py}, ctx)
+    assert r1.success
+    written1 = (ws / "escaped.py").read_text(encoding="utf-8")
+    assert written1 == "x = 1\ny = 2\nprint(x + y)"
+
+    # Case 2: Already contains real newlines + literal \n inside string literals -> untouched!
+    multiline_py = 'a = "hello\\nworld"\nb = "foo\\nbar"\nprint(a, b)\n'
+    r2 = reg.execute("write_file", {"path": "multiline.py", "content": multiline_py}, ctx)
+    assert r2.success
+    written2 = (ws / "multiline.py").read_text(encoding="utf-8")
+    assert written2 == multiline_py
+    assert '\\n' in written2
+
+    # Case 3: Syntax check applies ONLY to .py files, never to .md/.json/.yaml
+    r_md = reg.execute("write_file", {"path": "notes.md", "content": "# Heading\n\nnot valid python: def (((\n"}, ctx)
+    assert r_md.success
+    assert "SyntaxError" not in r_md.output
+
+    r_bad_py = reg.execute("write_file", {"path": "broken.py", "content": "def broken(:\n    pass\n"}, ctx)
+    assert r_bad_py.success
+    assert "Python SyntaxError" in r_bad_py.output

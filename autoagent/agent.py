@@ -1,0 +1,534 @@
+"""Core autonomous agent orchestrating Plan -> Act -> Observe -> Verify -> Replan."""
+
+from __future__ import annotations
+
+import json
+import logging
+import uuid
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Callable
+
+from autoagent.config import AppConfig
+from autoagent.executor import Executor
+from autoagent.models import ModelExhaustedError, ModelRouter, OllamaClient
+from autoagent.planner import Planner
+from autoagent.safety import AuditLogger, BudgetExceededError, BudgetTracker, LoopDetector, SafetyPolicy
+from autoagent.schemas import Plan, TaskStatus, VerificationResult, utc_now_iso
+from autoagent.tools import ToolContext, ToolRegistry, build_default_registry
+from autoagent.verifier import Verifier
+
+logger = logging.getLogger(__name__)
+
+
+@dataclass
+class AgentRunResult:
+    task_id: str
+    status: TaskStatus
+    result: str = ""
+    error: str = ""
+    plan: Plan | None = None
+    verification: VerificationResult | None = None
+    steps_taken: int = 0
+    tokens_used: int = 0
+    elapsed_seconds: float = 0.0
+    replan_count: int = 0
+    files_changed: list[str] = field(default_factory=list)
+    report_path: Path | None = None
+
+
+def write_task_report(
+    report_path: Path,
+    *,
+    task_id: str,
+    task_prompt: str,
+    status: TaskStatus,
+    plan: Plan | None,
+    step_results: list[dict[str, Any]],
+    verification: VerificationResult | None,
+    files_changed: list[str],
+    steps_taken: int,
+    tokens_used: int,
+    elapsed_seconds: float,
+    replan_count: int,
+    error: str = "",
+    resumed_from_step: int | None = None,
+) -> Path:
+    """Write a structured Markdown report (report.md) for a completed or failed task."""
+    report_path.parent.mkdir(parents=True, exist_ok=True)
+    lines: list[str] = [
+        f"# Task Report: {task_id}",
+        "",
+        f"- **Status:** `{status.value}`",
+        f"- **Generated:** {utc_now_iso()}",
+        f"- **Steps Taken:** {steps_taken}",
+        f"- **Tokens Used:** {tokens_used}",
+        f"- **Elapsed Time:** {elapsed_seconds:.2f}s",
+        f"- **Replans:** {replan_count}",
+    ]
+    if resumed_from_step is not None:
+        lines.append(f"- **Recovery:** Resumed from checkpoint at step index {resumed_from_step} after prior interruption")
+    lines.extend([
+        "",
+        "## Task Prompt",
+        "",
+        task_prompt,
+        "",
+    ])
+
+    if error:
+        lines.extend(["## Error / Failure Reason", "", f"```\n{error}\n```", ""])
+
+    if plan is not None:
+        lines.extend(["## Plan", "", f"**Goal:** {plan.goal}", "", "### Success Criteria", ""])
+        for c in plan.success_criteria:
+            lines.append(f"- {c}")
+        lines.extend(["", "### Planned Steps", ""])
+        for s in plan.steps:
+            lines.append(f"{s.id}. {s.description}")
+        lines.append("")
+
+    lines.extend(["## Execution Log", ""])
+    if step_results:
+        for sr in step_results:
+            st = sr.get("status", "unknown")
+            desc = sr.get("description", "")
+            summary = sr.get("summary") or sr.get("error") or ""
+            lines.append(f"- **Step {sr.get('step_id')}** (`{st}`): {desc}")
+            if summary:
+                lines.append(f"  - {summary}")
+    else:
+        lines.append("- No steps were executed.")
+    lines.append("")
+
+    lines.extend(["## Files Changed", ""])
+    if files_changed:
+        for f in files_changed:
+            lines.append(f"- `{f}`")
+    else:
+        lines.append("- None")
+    lines.append("")
+
+    if verification is not None:
+        lines.extend(
+            [
+                "## Verification",
+                "",
+                f"- **Passed:** `{verification.passed}`",
+                f"- **Summary:** {verification.summary}",
+                "",
+            ]
+        )
+        for cr in verification.criteria_results:
+            mark = "PASS" if cr.passed else "FAIL"
+            lines.append(f"- [{mark}] {cr.criterion} — {cr.evidence}")
+        if verification.missing_or_failed:
+            lines.append("")
+            lines.append("**Missing / Failed:** " + "; ".join(verification.missing_or_failed))
+
+    report_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return report_path
+
+
+class AutonomousAgent:
+    """Runs a task end-to-end with planning, execution, verification, replanning, and checkpointing."""
+
+    def __init__(
+        self,
+        config: AppConfig,
+        *,
+        router: ModelRouter | None = None,
+        client: OllamaClient | None = None,
+        registry: ToolRegistry | None = None,
+        approval_callback: Callable[[str, str, str], bool] | None = None,
+        context_manager_factory: Callable[[Path, ModelRouter], Any] | None = None,
+        memory_store: Any | None = None,
+        on_event: Callable[[str, dict[str, Any]], None] | None = None,
+    ):
+        self.config = config
+        self.config.ensure_dirs()
+        self._owns_client = client is None and router is None
+        self.client = client or (router.client if router else OllamaClient(config))
+        self.router = router or ModelRouter(config, self.client)
+        self.registry = registry or build_default_registry(config)
+        self.approval_callback = approval_callback
+        self.context_manager_factory = context_manager_factory
+        self.memory_store = memory_store
+        self.on_event = on_event
+
+    def close(self) -> None:
+        if self._owns_client:
+            self.client.close()
+
+    def _emit(self, event_type: str, data: dict[str, Any]) -> None:
+        if self.on_event:
+            try:
+                self.on_event(event_type, data)
+            except Exception:
+                pass
+
+    def _workspace_listing(self) -> str:
+        ws = self.config.workspace_path
+        if not ws.exists():
+            return "(empty)"
+        items = sorted(p.relative_to(ws) for p in ws.rglob("*") if p.is_file())[:40]
+        return "\n".join(str(p) for p in items) if items else "(empty)"
+
+    def run(
+        self,
+        task_prompt: str,
+        *,
+        task_id: str | None = None,
+        checkpoint: dict[str, Any] | None = None,
+        checkpoint_callback: Callable[[dict[str, Any]], None] | None = None,
+        cancel_check: Callable[[], bool] | None = None,
+    ) -> AgentRunResult:
+        tid = task_id or f"task_{uuid.uuid4().hex[:10]}"
+        task_dir = self.config.data_path / "tasks" / tid
+        task_dir.mkdir(parents=True, exist_ok=True)
+        audit_logger = AuditLogger(task_dir / "audit.jsonl", task_id=tid)
+        report_path = task_dir / "report.md"
+
+        # Wire audit logger onto router for this task run
+        prev_audit_cb = self.router.audit_callback
+        self.router.audit_callback = audit_logger.log
+
+        safety = SafetyPolicy(self.config, workspace_root=self.config.workspace_path)
+        ctx = ToolContext(
+            config=self.config,
+            safety=safety,
+            workspace_root=self.config.workspace_path,
+            task_id=tid,
+            audit_logger=audit_logger,
+            approval_callback=self.approval_callback,
+            router=self.router,
+        )
+
+        # Optional context manager (Phase 6)
+        context_mgr = None
+        if self.context_manager_factory is not None:
+            context_mgr = self.context_manager_factory(task_dir / "outputs", self.router)
+        else:
+            try:
+                from autoagent.context import ContextManager
+
+                context_mgr = ContextManager(self.config, self.router, output_dir=task_dir / "outputs")
+            except ImportError:
+                context_mgr = None
+
+        # Restore checkpoint if resuming after crash
+        cp = checkpoint or {}
+        budget = BudgetTracker(
+            max_steps=self.config.budgets.max_steps,
+            max_time_seconds=self.config.budgets.max_time_seconds,
+            max_tokens=self.config.budgets.max_tokens,
+            max_replans=self.config.budgets.max_replans,
+            initial_steps=int(cp.get("steps_taken", 0)),
+            initial_tokens=int(cp.get("tokens_used", 0)),
+            initial_elapsed_seconds=float(cp.get("elapsed_seconds", 0.0)),
+            initial_replans=int(cp.get("replan_count", 0)),
+        )
+        loop_detector = LoopDetector(threshold=self.config.budgets.loop_detection_threshold)
+
+        plan: Plan | None = None
+        if cp.get("plan_json"):
+            try:
+                plan = Plan.model_validate_json(cp["plan_json"])
+            except Exception:
+                plan = None
+
+        step_results: list[dict[str, Any]] = list(cp.get("step_results", []))
+        current_step_index: int = int(cp.get("current_step_index", 0))
+        resumed_from_step: int | None = current_step_index if checkpoint else None
+        ctx.files_changed = list(cp.get("files_changed", []))
+
+        planner = Planner(self.router, tool_names=self.registry.names())
+        executor = Executor(self.router, self.registry, context_manager=context_mgr)
+        verifier = Verifier(self.router)
+
+        # Retrieve relevant lessons from memory if configured
+        memories: list[str] = []
+        if self.memory_store is not None:
+            try:
+                memories = self.memory_store.retrieve(task_prompt, limit=3)
+            except Exception as exc:
+                logger.debug("Memory retrieval failed: %s", exc)
+
+        verification: VerificationResult | None = None
+        final_status = TaskStatus.FAILED
+        final_error = ""
+        final_summary = ""
+
+        def persist_checkpoint() -> None:
+            if checkpoint_callback is None:
+                return
+            state = {
+                "task_id": tid,
+                "plan_json": plan.model_dump_json() if plan else "",
+                "current_step_index": current_step_index,
+                "step_results": step_results,
+                "steps_taken": budget.steps_taken,
+                "tokens_used": budget.tokens_used,
+                "elapsed_seconds": round(budget.elapsed_seconds, 2),
+                "replan_count": budget.replan_count,
+                "files_changed": list(ctx.files_changed),
+            }
+            checkpoint_callback(state)
+
+        try:
+            audit_logger.log({"event": "task_started", "prompt": task_prompt, "resumed": bool(checkpoint)})
+            self._emit("task_started", {"task_id": tid, "prompt": task_prompt, "resumed": bool(checkpoint)})
+
+            # Initial planning if not already restored from checkpoint
+            if plan is None:
+                budget.check()
+                self._emit("planning", {"task_id": tid, "replan": 0})
+                plan, tok = planner.create_plan(
+                    task_prompt,
+                    memories=memories,
+                    workspace_listing=self._workspace_listing(),
+                )
+                budget.record_tokens(tok)
+                current_step_index = 0
+                persist_checkpoint()
+                audit_logger.log({"event": "plan_created", "plan": plan.model_dump()})
+                self._emit("plan_ready", {"task_id": tid, "plan": plan.model_dump()})
+
+            # Outer Plan -> Act -> Observe -> Verify -> Replan loop
+            while True:
+                if cancel_check and cancel_check():
+                    final_status = TaskStatus.CANCELLED
+                    final_error = "Task cancelled by user"
+                    break
+
+                replan_needed = False
+                replan_reason = ""
+                hard_abort = False
+
+                assert plan is not None
+                while current_step_index < len(plan.steps):
+                    if cancel_check and cancel_check():
+                        final_status = TaskStatus.CANCELLED
+                        final_error = "Task cancelled by user"
+                        hard_abort = True
+                        break
+
+                    budget.check()
+                    step = plan.steps[current_step_index]
+                    self._emit(
+                        "step_started",
+                        {
+                            "task_id": tid,
+                            "step_index": current_step_index,
+                            "step_id": step.id,
+                            "description": step.description,
+                        },
+                    )
+                    audit_logger.log(
+                        {
+                            "event": "step_started",
+                            "step_index": current_step_index,
+                            "step_id": step.id,
+                            "description": step.description,
+                        }
+                    )
+
+                    outcome = executor.execute_step(
+                        task_prompt=task_prompt,
+                        plan=plan,
+                        step=step,
+                        prior_results=step_results,
+                        ctx=ctx,
+                        budget=budget,
+                        loop_detector=loop_detector,
+                        on_event=self._emit,
+                    )
+
+                    entry = {
+                        "step_index": current_step_index,
+                        "step_id": step.id,
+                        "description": step.description,
+                        "status": "done" if outcome.success else "failed",
+                        "summary": outcome.summary,
+                        "error": outcome.error,
+                        "tool_calls": outcome.tool_calls,
+                    }
+                    step_results.append(entry)
+                    audit_logger.log({"event": "step_finished", **entry})
+                    self._emit("step_finished", {"task_id": tid, **entry})
+
+                    if outcome.budget_exceeded:
+                        final_status = TaskStatus.FAILED
+                        final_error = outcome.error
+                        hard_abort = True
+                        persist_checkpoint()
+                        break
+
+                    if outcome.approval_denied:
+                        final_status = TaskStatus.FAILED
+                        final_error = outcome.error
+                        hard_abort = True
+                        persist_checkpoint()
+                        break
+
+                    if outcome.loop_detected:
+                        replan_needed = True
+                        replan_reason = outcome.error
+                        persist_checkpoint()
+                        break
+
+                    if not outcome.success:
+                        replan_needed = True
+                        replan_reason = f"Step {step.id} ('{step.description}') failed: {outcome.error}"
+                        persist_checkpoint()
+                        break
+
+                    current_step_index += 1
+                    persist_checkpoint()
+
+                if hard_abort:
+                    break
+
+                # If all steps succeeded, run independent Verifier
+                if not replan_needed:
+                    budget.check()
+                    self._emit("verifying", {"task_id": tid})
+                    verification, tok = verifier.verify(
+                        task_prompt=task_prompt,
+                        plan=plan,
+                        step_results=step_results,
+                        workspace_root=self.config.workspace_path,
+                        files_changed=ctx.files_changed,
+                    )
+                    budget.record_tokens(tok)
+                    audit_logger.log({"event": "verification", "result": verification.model_dump()})
+                    self._emit("verified", {"task_id": tid, "result": verification.model_dump()})
+
+                    if verification.passed:
+                        final_status = TaskStatus.DONE
+                        final_summary = verification.summary
+                        break
+
+                    replan_needed = True
+                    missing = "; ".join(verification.missing_or_failed)
+                    replan_reason = (
+                        f"Verification failed: {verification.summary}. "
+                        f"Missing/failed: {missing}. Suggested fix: {verification.suggested_fix}"
+                    )
+
+                # Handle replanning
+                if replan_needed:
+                    if not budget.can_replan():
+                        final_status = TaskStatus.FAILED
+                        final_error = f"Max replans ({budget.max_replans}) exhausted. Last reason: {replan_reason}"
+                        break
+
+                    budget.check()
+                    budget.record_replan()
+                    loop_detector.reset()
+                    self._emit(
+                        "replanning",
+                        {"task_id": tid, "replan_count": budget.replan_count, "reason": replan_reason},
+                    )
+                    audit_logger.log(
+                        {
+                            "event": "replan_triggered",
+                            "replan_count": budget.replan_count,
+                            "reason": replan_reason,
+                        }
+                    )
+
+                    plan, tok = planner.replan(
+                        task_prompt=task_prompt,
+                        previous_plan=plan,
+                        step_results=step_results,
+                        failure_reason=replan_reason,
+                        memories=memories,
+                        workspace_listing=self._workspace_listing(),
+                    )
+                    budget.record_tokens(tok)
+                    current_step_index = 0
+                    persist_checkpoint()
+                    audit_logger.log({"event": "plan_revised", "plan": plan.model_dump()})
+                    self._emit("plan_ready", {"task_id": tid, "plan": plan.model_dump(), "replan": budget.replan_count})
+
+        except BudgetExceededError as exc:
+            final_status = TaskStatus.FAILED
+            final_error = str(exc)
+            audit_logger.log({"event": "budget_exceeded", "error": final_error})
+        except ModelExhaustedError as exc:
+            final_status = TaskStatus.FAILED
+            final_error = str(exc)
+            audit_logger.log({"event": "model_exhausted", "error": final_error})
+        except Exception as exc:
+            final_status = TaskStatus.FAILED
+            final_error = f"Unhandled agent error: {type(exc).__name__}: {exc}"
+            logger.exception("Unhandled error during task %s", tid)
+            audit_logger.log({"event": "agent_error", "error": final_error})
+        finally:
+            self.router.audit_callback = prev_audit_cb
+            persist_checkpoint()
+            write_task_report(
+                report_path,
+                task_id=tid,
+                task_prompt=task_prompt,
+                status=final_status,
+                plan=plan,
+                step_results=step_results,
+                verification=verification,
+                files_changed=ctx.files_changed,
+                steps_taken=budget.steps_taken,
+                tokens_used=budget.tokens_used,
+                elapsed_seconds=budget.elapsed_seconds,
+                replan_count=budget.replan_count,
+                error=final_error,
+                resumed_from_step=resumed_from_step,
+            )
+            audit_logger.log(
+                {
+                    "event": "task_finished",
+                    "status": final_status.value,
+                    "steps_taken": budget.steps_taken,
+                    "tokens_used": budget.tokens_used,
+                    "elapsed_seconds": round(budget.elapsed_seconds, 2),
+                    "replan_count": budget.replan_count,
+                    "error": final_error,
+                    "report_path": str(report_path),
+                }
+            )
+            self._emit(
+                "task_finished",
+                {
+                    "task_id": tid,
+                    "status": final_status.value,
+                    "result": final_summary,
+                    "error": final_error,
+                    "report_path": str(report_path),
+                },
+            )
+
+        # Store lesson in memory if completed (or notable failure)
+        if self.memory_store is not None and final_status == TaskStatus.DONE:
+            try:
+                lesson = (
+                    f"Task: {task_prompt[:200]} | Outcome: {final_summary[:300]} | "
+                    f"Files: {', '.join(ctx.files_changed[:5])}"
+                )
+                self.memory_store.add_memory(tid, task_prompt, lesson)
+            except Exception as exc:
+                logger.debug("Failed to store memory: %s", exc)
+
+        return AgentRunResult(
+            task_id=tid,
+            status=final_status,
+            result=final_summary,
+            error=final_error,
+            plan=plan,
+            verification=verification,
+            steps_taken=budget.steps_taken,
+            tokens_used=budget.tokens_used,
+            elapsed_seconds=round(budget.elapsed_seconds, 2),
+            replan_count=budget.replan_count,
+            files_changed=list(ctx.files_changed),
+            report_path=report_path,
+        )

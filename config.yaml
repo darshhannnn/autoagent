@@ -1,0 +1,111 @@
+ollama:
+  base_url: "http://127.0.0.1:11434"
+  max_loaded_models: 1
+  request_timeout_seconds: 180
+  connect_timeout_seconds: 10
+  max_retries: 3
+  retry_backoff_seconds: 2.0
+  keep_alive: "5m"
+  embedding_model: "nomic-embed-text"
+
+models:
+  roles:
+    planner:
+      - "gpt-oss:120b-cloud"
+      - "nemotron-3-super:cloud"
+      - "qwen3:8b"
+    critic:
+      - "gpt-oss:120b-cloud"
+      - "nemotron-3-super:cloud"
+      - "qwen3:8b"
+    executor:
+      - "qwen3:8b"
+      - "gpt-oss:20b-cloud"
+    coder:
+      - "qwen2.5-coder:7b"
+      - "gpt-oss:120b-cloud"
+    summarizer:
+      - "gemma3:1b-it-qat"
+    router:
+      - "gemma3:1b-it-qat"
+  avoid_models:
+    - "gpt-oss:20b"
+
+workspace:
+  root: "./workspace"
+  data_dir: "./data"
+  custom_tools_dir: "./tools"
+
+budgets:
+  max_steps: 25
+  max_time_seconds: 600
+  max_tokens: 120000
+  max_replans: 3
+  loop_detection_threshold: 3
+
+context:
+  max_history_tokens: 12000
+  keep_recent_messages: 6
+  max_tool_output_chars: 4000
+
+safety:
+  shell_timeout_seconds: 60
+  python_timeout_seconds: 60
+  shell_allowlist:
+    - "python"
+    - "python3"
+    - "pytest"
+    - "dir"
+    - "ls"
+    - "cat"
+    - "type"
+    - "echo"
+    - "pwd"
+    - "cd"
+    - "git status"
+    - "git diff"
+    - "git log"
+    - "findstr"
+    - "rg"
+    - "head"
+    - "tail"
+    - "wc"
+    - "where"
+    - "whoami"
+  shell_denylist_patterns:
+    - "(?i)\\brm\\s+-[a-z]*[rf]"
+    - "(?i)\\brm\\b"
+    - "(?i)\\bdel\\b"
+    - "(?i)\\berase\\b"
+    - "(?i)\\brmdir\\b"
+    - "(?i)\\brd\\s+/"
+    - "(?i)remove-item"
+    - "(?i)\\bformat\\b"
+    - "(?i)\\bshutdown\\b"
+    - "(?i)\\brestart-computer\\b"
+    - "(?i)\\bgit\\s+push\\b"
+    - "(?i)\\bgit\\s+reset\\s+--hard\\b"
+    - "(?i)\\bpip\\s+install\\b"
+    - "(?i)\\buv\\s+(pip\\s+)?install\\b"
+    - "(?i)\\bnpm\\s+install\\b"
+    - "(?i)\\bwinget\\s+install\\b"
+    - "(?i)\\bchoco\\s+install\\b"
+    - "(?i)\\bcurl\\b.*(-X\\s*(POST|PUT|DELETE|PATCH)|-d\\s|--data)"
+    - "(?i)invoke-webrequest.*-method\\s+(post|put|delete|patch)"
+    - "(?i)invoke-restmethod.*-method\\s+(post|put|delete|patch)"
+  approval_timeout_seconds: 300
+
+scheduler:
+  poll_interval_seconds: 2.0
+  concurrency: 1
+  max_task_retries: 2
+
+approvals:
+  mode: "auto" # auto | cli | telegram | queue
+  telegram_poll_interval_seconds: 2.0
+
+dashboard:
+  host: "127.0.0.1"
+  port: 8765
+
+mcp_servers: {}

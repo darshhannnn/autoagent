@@ -1,0 +1,185 @@
+"""Delegate code-writing subtasks to the specialized 'coder' model role."""
+
+from __future__ import annotations
+
+import importlib.metadata
+import re
+
+from autoagent.models import strip_thinking
+from autoagent.schemas import ToolResult
+from autoagent.tools import ToolContext, tool
+
+
+def _installed_packages_summary() -> str:
+    """Dynamically inspect installed third-party packages in the active Python environment."""
+    try:
+        names = sorted({(d.metadata.get("Name") or "").lower() for d in importlib.metadata.distributions() if d.metadata.get("Name")})
+        return ", ".join(names[:40])
+    except Exception:
+        return "(standard library)"
+
+_CODER_SYSTEM = """You are the specialized Coder model for autoagent.
+Given a coding subtask and optional existing file contents, produce complete, clean, bug-free source files.
+
+Output format (FOLLOW EXACTLY):
+For each file to create or update, output a header line `FILE: <relative_path>` immediately followed by a fenced code block containing the FULL file content:
+
+FILE: example.py
+```python
+# complete file content here
+```
+
+Rules:
+- All file paths MUST be relative paths inside the workspace (no '..' or absolute paths).
+- Output the complete, runnable file content (never truncate or use placeholders like `...`).
+- Ensure Python code handles UTF-8 encoding safely on Windows (`encoding="utf-8"`).
+- Use Python standard library modules or packages installed in the active environment.
+"""
+
+_FILE_BLOCK_RE = re.compile(
+    r"(?:^|\n)\s*(?:###\s*)?(?:\*\*)?FILE:\s*`?([^\n`]+?)`?(?:\*\*)?\s*\n+```[a-zA-Z0-9_+-]*\n(.*?)```",
+    re.DOTALL,
+)
+_ANY_FENCE_RE = re.compile(r"```[a-zA-Z0-9_+-]*\n(.*?)```", re.DOTALL)
+
+
+def parse_coder_files(text: str, default_target: str | None = None) -> list[tuple[str, str]]:
+    """Extract (relative_path, content) pairs from markdown FILE: fenced blocks."""
+    cleaned = strip_thinking(text)
+    matches = _FILE_BLOCK_RE.findall(cleaned)
+    results: list[tuple[str, str]] = []
+    for raw_path, body in matches:
+        p = raw_path.strip().strip("'\"")
+        if p:
+            results.append((p, body))
+
+    if not results and default_target:
+        fence = _ANY_FENCE_RE.search(cleaned)
+        if fence:
+            results.append((default_target, fence.group(1)))
+
+    return results
+
+
+@tool
+def delegate_to_coder(
+    task_description: str,
+    target_files: list[str] | None = None,
+    apply_changes: bool = True,
+    ctx: ToolContext | None = None,
+) -> ToolResult:
+    """Delegate a code-writing or code-editing subtask to the specialized coder model.
+
+    Args:
+        task_description: Detailed specification of the code to write or modify.
+        target_files: Optional list of existing or target relative file paths in the workspace.
+        apply_changes: If true (default), write the returned files directly into the workspace.
+    """
+    assert ctx is not None
+    if ctx.router is None:
+        return ToolResult(
+            tool_name="delegate_to_coder",
+            success=False,
+            error="No ModelRouter available in ToolContext for delegate_to_coder",
+        )
+
+    existing_context_parts: list[str] = []
+    for rel in target_files or []:
+        target = ctx.safety.resolve_workspace_path(rel)
+        if target.exists() and target.is_file():
+            text = target.read_text(encoding="utf-8", errors="replace")
+            existing_context_parts.append(f"--- Existing file: {rel} ---\n{text[:8000]}")
+        else:
+            existing_context_parts.append(f"--- Target file (create this file): {rel} ---")
+
+    user_prompt = (
+        f"Coding Subtask:\n{task_description}\n"
+        f"\nEnvironment: Python standard library + installed packages: {_installed_packages_summary()}\n"
+        "(Only import modules from the Python standard library or the installed packages listed above.)\n"
+    )
+    if existing_context_parts:
+        user_prompt += "\nFile Context:\n" + "\n\n".join(existing_context_parts)
+
+    messages = [
+        {"role": "system", "content": _CODER_SYSTEM},
+        {"role": "user", "content": user_prompt},
+    ]
+
+    default_target = target_files[0] if target_files and len(target_files) == 1 else None
+    parsed_files: list[tuple[str, str]] = []
+    last_resp = None
+
+    for attempt in range(2):
+        try:
+            resp = ctx.router.chat("coder", messages, temperature=0.1)
+            last_resp = resp
+        except Exception as exc:
+            return ToolResult(tool_name="delegate_to_coder", success=False, error=f"Coder model failed: {exc}")
+
+        parsed_files = parse_coder_files(resp.content, default_target=default_target)
+        if not parsed_files:
+            if attempt == 0:
+                messages = messages + [
+                    {"role": "assistant", "content": resp.content},
+                    {
+                        "role": "user",
+                        "content": (
+                            "No `FILE: <path>` fenced code block was found in your output. "
+                            "Respond with `FILE: <relative_path>` followed by a fenced ``` code block."
+                        ),
+                    },
+                ]
+                continue
+            return ToolResult(
+                tool_name="delegate_to_coder",
+                success=False,
+                error="Coder model did not return any FILE: code blocks.",
+            )
+
+        # Validate Python syntax before writing; retry once if SyntaxError found
+        syntax_errors: list[str] = []
+        for rel_path, content in parsed_files:
+            if rel_path.lower().endswith(".py"):
+                try:
+                    compile(content, rel_path, "exec")
+                except SyntaxError as exc:
+                    syntax_errors.append(f"{rel_path} line {exc.lineno}: {exc.msg}")
+
+        if syntax_errors and attempt == 0:
+            messages = messages + [
+                {"role": "assistant", "content": resp.content},
+                {
+                    "role": "user",
+                    "content": (
+                        "Your Python code has syntax errors:\n"
+                        + "\n".join(syntax_errors)
+                        + "\nPlease return the complete, syntax-valid FILE: code block(s)."
+                    ),
+                },
+            ]
+            continue
+        break
+
+    applied: list[str] = []
+    previews: list[str] = []
+
+    for rel_path, content in parsed_files:
+        target = ctx.safety.resolve_workspace_path(rel_path)
+        if apply_changes:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(content, encoding="utf-8")
+            ctx.record_file_changed(target)
+            applied.append(str(target.relative_to(ctx.workspace_root)))
+            previews.append(f"WRITE {rel_path} ({len(content)} chars)")
+        else:
+            previews.append(f"PROPOSED WRITE {rel_path}:\n{content[:800]}")
+
+    model_name = last_resp.model if last_resp else "coder"
+    tokens = last_resp.total_tokens if last_resp else 0
+    return ToolResult(
+        tool_name="delegate_to_coder",
+        success=True,
+        output=f"Coder ({model_name}) generated {len(parsed_files)} file(s):\n" + "\n".join(previews),
+        files_changed=applied,
+        metadata={"model": model_name, "tokens": tokens},
+    )
