@@ -359,6 +359,232 @@ scheduler:
         server.shutdown()
 
 
+def test_taskkill_during_inflight_run_shell(tmp_path: Path):
+    """Hardening test: kill daemon with taskkill /F /T while a slow run_shell (`ping -n 30 127.0.0.1`) is actively running."""
+    state = {"plan_calls": 0, "step1_calls": 0, "step2_calls": 0}
+
+    class SlowShellMockOllama(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:
+            return
+
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length", "0"))
+            body = json.loads(self.rfile.read(length).decode("utf-8"))
+            if self.path != "/api/chat":
+                self.send_response(404)
+                self.end_headers()
+                return
+            messages = body.get("messages", [])
+            user_text = "\n".join(str(m.get("content", "")) for m in messages)
+            has_tools = bool(body.get("tools"))
+
+            if not has_tools and "VerificationResult" in user_text:
+                resp_obj = {
+                    "message": {
+                        "role": "assistant",
+                        "content": VerificationResult(passed=True, summary="Step 1 and recovered Step 2 verified").model_dump_json(),
+                    },
+                    "prompt_eval_count": 10,
+                    "eval_count": 10,
+                }
+            elif not has_tools:
+                state["plan_calls"] += 1
+                plan = Plan(
+                    goal="Append step1 marker once, then run slow ping step",
+                    success_criteria=["step1.log has exactly one line", "ping step succeeded"],
+                    steps=[
+                        PlanStep(id=1, description="Run step1_marker.py once"),
+                        PlanStep(id=2, description="Run ping check via run_shell"),
+                    ],
+                )
+                resp_obj = {
+                    "message": {"role": "assistant", "content": plan.model_dump_json()},
+                    "prompt_eval_count": 10,
+                    "eval_count": 10,
+                }
+            else:
+                has_tool_result = any(m.get("role") == "tool" for m in messages)
+                if "CURRENT STEP (1)" in user_text:
+                    if not has_tool_result:
+                        state["step1_calls"] += 1
+                        resp_obj = {
+                            "message": {
+                                "role": "assistant",
+                                "content": "",
+                                "tool_calls": [
+                                    {
+                                        "id": "s1",
+                                        "function": {
+                                            "name": "run_shell",
+                                            "arguments": {"command": "python step1_marker.py"},
+                                        },
+                                    }
+                                ],
+                            },
+                            "prompt_eval_count": 5,
+                            "eval_count": 5,
+                        }
+                    else:
+                        resp_obj = {
+                            "message": {"role": "assistant", "content": "Step 1 marker appended once."},
+                            "prompt_eval_count": 5,
+                            "eval_count": 5,
+                        }
+                else:
+                    if not has_tool_result:
+                        state["step2_calls"] += 1
+                        # On run 1 (before kill): slow 30-second ping so taskkill hits mid-subprocess!
+                        # On run 2 (after recovery): quick 2-packet ping so recovered step completes cleanly.
+                        ping_cmd = "ping -n 30 127.0.0.1" if state["step2_calls"] == 1 else "ping -n 2 127.0.0.1"
+                        resp_obj = {
+                            "message": {
+                                "role": "assistant",
+                                "content": "",
+                                "tool_calls": [
+                                    {
+                                        "id": f"s2_{state['step2_calls']}",
+                                        "function": {
+                                            "name": "run_shell",
+                                            "arguments": {"command": ping_cmd},
+                                        },
+                                    }
+                                ],
+                            },
+                            "prompt_eval_count": 5,
+                            "eval_count": 5,
+                        }
+                    else:
+                        resp_obj = {
+                            "message": {"role": "assistant", "content": "Ping completed cleanly after recovery."},
+                            "prompt_eval_count": 5,
+                            "eval_count": 5,
+                        }
+
+            data = json.dumps(resp_obj).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    # Non-idempotent script: appends a line every time Step 1 runs -> proves Step 1 is NOT duplicated on resume!
+    (ws / "step1_marker.py").write_text(
+        "with open('step1.log', 'a', encoding='utf-8') as f:\n    f.write('STEP1_EXECUTED\\n')\nprint('OK')\n",
+        encoding="utf-8",
+    )
+
+    server = HTTPServer(("127.0.0.1", 0), SlowShellMockOllama)
+    port = server.server_address[1]
+    srv_thread = threading.Thread(target=server.serve_forever, daemon=True)
+    srv_thread.start()
+
+    try:
+        cfg_file = tmp_path / "config.yaml"
+        cfg_file.write_text(
+            f"""
+ollama:
+  base_url: "http://127.0.0.1:{port}"
+  request_timeout_seconds: 30
+  max_retries: 1
+models:
+  roles:
+    planner: ["qwen3:8b"]
+    critic: ["qwen3:8b"]
+    executor: ["qwen3:8b"]
+    coder: ["qwen2.5-coder:7b"]
+    summarizer: ["gemma3:1b-it-qat"]
+workspace:
+  root: "{ws.as_posix()}"
+  data_dir: "{(tmp_path / 'data').as_posix()}"
+safety:
+  shell_allowlist:
+    - "python"
+    - "ping"
+scheduler:
+  poll_interval_seconds: 0.2
+  concurrency: 1
+""",
+            encoding="utf-8",
+        )
+
+        queue = TaskQueue(tmp_path / "data" / "autoagent.db")
+        task = queue.add_task("Run step1_marker.py then ping", task_id="kill_inflight_shell")
+
+        proc1 = subprocess.Popen(
+            [sys.executable, "-m", "autoagent.cli", "daemon", "--config", str(cfg_file), "--poll-interval", "0.2"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        try:
+            # Wait until `tool_start` for `ping -n 30 127.0.0.1` is logged in SQLite (meaning ping subprocess is IN FLIGHT!)
+            deadline = time.monotonic() + 20
+            in_flight = False
+            while time.monotonic() < deadline:
+                logs = queue.get_logs(task.id, limit=50)
+                if any(
+                    e["event_type"] == "tool_start" and "ping -n 30 127.0.0.1" in e["message"]
+                    for e in logs
+                ):
+                    in_flight = True
+                    break
+                time.sleep(0.1)
+            assert in_flight, "Daemon 1 never entered in-flight ping run_shell"
+            time.sleep(1.0)  # Let ping.exe actively run before forceful kill
+
+            # Forceful Windows kill (/F /T terminates daemon AND in-flight ping.exe)
+            subprocess.run(["taskkill", "/F", "/T", "/PID", str(proc1.pid)], check=True, capture_output=True)
+            proc1.wait(timeout=10)
+        finally:
+            if proc1.poll() is None:
+                proc1.kill()
+
+        # Confirm task is stale RUNNING in SQLite and Step 2 never emitted tool_end before kill
+        stuck = queue.get_task(task.id)
+        assert stuck is not None and stuck.status == TaskStatus.RUNNING
+        assert stuck.current_step_index == 1
+        pre_kill_logs = queue.get_logs(task.id, limit=50)
+        assert not any(e["event_type"] == "tool_end" and "run_shell" in e["message"] and e["id"] > max(x["id"] for x in pre_kill_logs if "ping -n 30" in x["message"]) for e in pre_kill_logs)
+
+        # Restart Daemon #2 -> should recover stale RUNNING task and resume at Step 2
+        proc2 = subprocess.Popen(
+            [sys.executable, "-m", "autoagent.cli", "daemon", "--config", str(cfg_file), "--poll-interval", "0.2"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        try:
+            deadline = time.monotonic() + 25
+            while time.monotonic() < deadline:
+                t_now = queue.get_task(task.id)
+                if t_now and t_now.status in (TaskStatus.DONE, TaskStatus.FAILED):
+                    break
+                time.sleep(0.2)
+        finally:
+            subprocess.run(["taskkill", "/F", "/T", "/PID", str(proc2.pid)], capture_output=True)
+            proc2.wait(timeout=10)
+
+        final = queue.get_task(task.id)
+        assert final is not None
+        assert final.status == TaskStatus.DONE, f"Expected DONE, got {final.status} ({final.error})"
+        assert final.retries == 1
+        assert state["plan_calls"] == 1
+        assert state["step1_calls"] == 1  # Step 1 did NOT re-run!
+        assert state["step2_calls"] == 2  # Step 2 ran before kill and re-ran cleanly after recovery!
+
+        # Verify zero duplicated side effects from Step 1
+        marker_lines = (ws / "step1.log").read_text(encoding="utf-8").splitlines()
+        assert marker_lines == ["STEP1_EXECUTED"]
+
+        # Verify report.md explicitly records the recovery and continuous Step 1 + Step 2 history
+        report_text = Path(final.report_path).read_text(encoding="utf-8")
+        assert "Recovery:" in report_text
+        assert "Resumed from checkpoint at step index 1" in report_text
+        assert "Step 1" in report_text and "Step 2" in report_text
+    finally:
+        server.shutdown()
+
+
 def test_cli_add_status_logs_approve_cancel(tmp_path: Path):
     cfg_file = tmp_path / "config.yaml"
     cfg_file.write_text(
