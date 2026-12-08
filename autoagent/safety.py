@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -136,21 +137,61 @@ class BudgetTracker:
         self.replan_count += 1
 
 
+_FINGERPRINT_SKIP_DIRS = frozenset({"__pycache__", ".pytest_cache", ".git", ".venv", "venv"})
+
+
+def compute_workspace_fingerprint(workspace_root: Path) -> str:
+    """Compute a fast SHA-256 fingerprint of workspace file paths, sizes, and mtimes (ignoring cache dirs)."""
+    h = hashlib.sha256()
+    if workspace_root.exists():
+        entries: list[str] = []
+        for fp in sorted(workspace_root.rglob("*")):
+            if not fp.is_file():
+                continue
+            rel_parts = fp.relative_to(workspace_root).parts
+            if any(part in _FINGERPRINT_SKIP_DIRS for part in rel_parts):
+                continue
+            try:
+                st = fp.stat()
+            except OSError:
+                continue
+            entries.append(f"{'/'.join(rel_parts)}|{st.st_size}|{st.st_mtime_ns}")
+        for line in entries:
+            h.update(line.encode("utf-8"))
+            h.update(b"\n")
+    return h.hexdigest()
+
+
 class LoopDetector:
-    """Detects repeated identical tool calls (tool name + canonical arguments)."""
+    """Detects repeated identical tool calls when the workspace state is unchanged."""
 
     def __init__(self, threshold: int = 3):
         self.threshold = max(2, threshold)
         self._counts: dict[str, int] = {}
+        self._last_ws_fp: dict[str, str | None] = {}
 
     @staticmethod
     def _fingerprint(tool_name: str, arguments: dict[str, Any]) -> str:
         canon = json.dumps(arguments, sort_keys=True, ensure_ascii=False, default=str)
         return f"{tool_name}::{canon}"
 
-    def record(self, tool_name: str, arguments: dict[str, Any]) -> int:
+    def record(
+        self,
+        tool_name: str,
+        arguments: dict[str, Any],
+        *,
+        workspace_fingerprint: str | None = None,
+    ) -> int:
         fp = self._fingerprint(tool_name, arguments)
-        count = self._counts.get(fp, 0) + 1
+        if workspace_fingerprint is not None:
+            prev_ws = self._last_ws_fp.get(fp)
+            if prev_ws is not None and prev_ws != workspace_fingerprint:
+                count = 1
+            else:
+                count = self._counts.get(fp, 0) + 1
+            self._last_ws_fp[fp] = workspace_fingerprint
+        else:
+            count = self._counts.get(fp, 0) + 1
         self._counts[fp] = count
         if count >= self.threshold:
             raise LoopDetectedError(tool_name, arguments, count)
@@ -158,6 +199,7 @@ class LoopDetector:
 
     def reset(self) -> None:
         self._counts.clear()
+        self._last_ws_fp.clear()
 
 
 _SCRUBBED_ENV_ALLOWLIST = (

@@ -8,7 +8,13 @@ from typing import Any
 
 from autoagent.models import ModelRouter, strip_thinking
 from autoagent.planner import criterion_matches
-from autoagent.safety import BudgetExceededError, BudgetTracker, LoopDetectedError, LoopDetector
+from autoagent.safety import (
+    BudgetExceededError,
+    BudgetTracker,
+    LoopDetectedError,
+    LoopDetector,
+    compute_workspace_fingerprint,
+)
 from autoagent.schemas import Plan, PlanStep, RunnableCheck, RunnableCheckResult
 from autoagent.tools import ToolContext, ToolRegistry
 from autoagent.verifier import execute_runnable_checks
@@ -248,7 +254,8 @@ class Executor:
                         )
 
                     try:
-                        loop_detector.record(tc.name, tc.arguments)
+                        ws_fp = compute_workspace_fingerprint(ctx.workspace_root)
+                        loop_detector.record(tc.name, tc.arguments, workspace_fingerprint=ws_fp)
                     except LoopDetectedError as exc:
                         return StepExecutionOutcome(
                             step_id=step.id,

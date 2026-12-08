@@ -402,6 +402,7 @@ class AutonomousAgent:
                         break
 
                     current_step_index += 1
+                    loop_detector.reset()
                     persist_checkpoint()
 
                 if hard_abort:

@@ -363,6 +363,42 @@ def test_budget_tracker_and_loop_detector():
     assert ld.record("read_file", {"path": "a.txt"}) == 1
 
 
+def test_loop_detector_workspace_fingerprint_edit_retest_vs_unchanged_loop(tmp_path: Path):
+    """Edit-then-retest must NOT trip; identical call x3 on unchanged workspace MUST trip."""
+    from autoagent.safety import compute_workspace_fingerprint
+
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    code_file = ws / "app.py"
+    code_file.write_text("x = 1\n", encoding="utf-8")
+
+    ld = LoopDetector(threshold=3)
+
+    # 1. Edit -> retest x4 must NOT trip because workspace fingerprint changes between calls
+    for i in range(4):
+        code_file.write_text(f"x = {i}\n" + (" " * i), encoding="utf-8")
+        fp = compute_workspace_fingerprint(ws)
+        assert ld.record("run_shell", {"command": "pytest"}, workspace_fingerprint=fp) == 1
+
+    # 2. Cache-only writes (.pytest_cache / __pycache__) do NOT change fingerprint -> 3x MUST trip!
+    ld.reset()
+    cache_dir = ws / ".pytest_cache"
+    cache_dir.mkdir()
+    fp1 = compute_workspace_fingerprint(ws)
+    assert ld.record("run_shell", {"command": "pytest"}, workspace_fingerprint=fp1) == 1
+
+    (cache_dir / "lastfailed").write_text("{}", encoding="utf-8")
+    fp2 = compute_workspace_fingerprint(ws)
+    assert fp2 == fp1
+    assert ld.record("run_shell", {"command": "pytest"}, workspace_fingerprint=fp2) == 2
+
+    (cache_dir / "lastfailed").write_text('{"test": true}', encoding="utf-8")
+    fp3 = compute_workspace_fingerprint(ws)
+    assert fp3 == fp1
+    with pytest.raises(LoopDetectedError):
+        ld.record("run_shell", {"command": "pytest"}, workspace_fingerprint=fp3)
+
+
 def test_write_file_unescape_only_when_zero_real_newlines(env):
     _, ws, _, _, reg, ctx, _ = env
 
