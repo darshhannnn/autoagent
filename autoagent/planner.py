@@ -23,7 +23,7 @@ Rules:
   - NEVER hard-code filenames in `runnable_checks` that are not explicitly fixed in the prompt or in `plan.steps`. For tests, prefer `pytest` run from the project/workspace root unless the exact test path is fixed in `plan.steps`.
   - If the prompt mentions a CLI / entry point: include a check running it on real sample input (e.g., `python -m wordstats sample.txt`) with expected output strings copied verbatim from the prompt (or structural tokens if none were specified).
   - If the prompt mentions pytest / tests with at least N cases: include a `pytest` check with `expected_output_contains` including `"<N> passed"` (e.g., `["5 passed"]`).
-  - If the prompt mentions a README: include a Windows check verifying it exists and is non-empty (e.g., `type README.md` or `type <pkg>\\README.md`).
+  - If the prompt mentions a README: include a structural Windows check `type README.md` (or `type <pkg>\\README.md`) with `expected_output_contains: ["#"]` or `[]` (checks file exists and is non-empty — NEVER require the literal filename `"README.md"` or `"README"` inside the README's text!).
 - Only reference tools from the available tools list.
 """
 
@@ -36,9 +36,16 @@ _CLI_TASK_RE = re.compile(r"(?i)\b(cli|entry\s*point|command[- ]line)\b")
 _README_TASK_RE = re.compile(r"(?i)\breadme(?:\.md)?\b")
 _MIN_TESTS_TASK_RE = re.compile(r"(?i)(?:pytest|tests?).*?at\s+least\s+(\d+)|at\s+least\s+(\d+)\s+(?:test|case)")
 _PYTEST_FILE_ARG_RE = re.compile(r"(?i)\bpytest\b[^\n]*?\b([a-zA-Z0-9_./\\-]+\.py)\b")
+_README_FILE_CHECK_RE = re.compile(r"(?i)^(?:type|dir)\s+.*readme(?:\.md)?\b")
+_FILENAME_AS_CONTENT_RE = re.compile(r"(?i)^(?:readme(?:\.md)?|[a-z0-9_.-]+\.(?:md|txt|py|json|yaml))$")
 _STRUCTURAL_EXPECTED_RE = re.compile(
-    r"(?i)^(\d+\s+passed|passed|collected|ok|usage:|#|readme|wordstats|[a-z0-9_./\\-]+\.(py|md|txt|json|yaml))$"
+    r"(?i)^(\d+\s+passed|passed|collected|ok|usage:|#|wordstats)$"
 )
+
+
+def is_structural_file_check(command: str) -> bool:
+    """Return True if a check is a structural README/file-existence check (e.g. `type README.md`)."""
+    return bool(_README_FILE_CHECK_RE.match(command.strip()))
 
 
 def is_expected_value_grounded(expected_sub: str, task_prompt: str) -> bool:
@@ -104,23 +111,35 @@ def validate_runnable_checks(plan: Plan, task_prompt: str = "") -> list[str]:
                 )
 
         non_empty_expected = [s.strip() for s in chk.expected_output_contains if s.strip()]
-        if not non_empty_expected:
-            issues.append(
-                f"Check #{idx} (`{cmd}`) has empty `expected_output_contains`. "
-                "Provide expected output substrings copied from the prompt or structural tokens (e.g. '5 passed')."
-            )
-        else:
-            invented = [s for s in non_empty_expected if not is_expected_value_grounded(s, task_prompt)]
-            if invented and task_prompt:
+        structural_file = is_structural_file_check(cmd)
+
+        if structural_file:
+            # Structural README/file checks: NEVER require the filename itself as content inside the file!
+            bad_filename_expect = [s for s in non_empty_expected if _FILENAME_AS_CONTENT_RE.match(s)]
+            if bad_filename_expect:
                 issues.append(
-                    f"Check #{idx} (`{cmd}`) contains invented expected_output_contains {invented!r} not in the user prompt. "
-                    "Only copy expected values from the user prompt or use structural assertions."
+                    f"Check #{idx} (`{cmd}`) requires filename {bad_filename_expect!r} as file content. "
+                    "README/file checks must be structural only (use `[]` or `['#']` for a heading)."
                 )
+            has_readme_check = True
+        else:
+            if not non_empty_expected:
+                issues.append(
+                    f"Check #{idx} (`{cmd}`) has empty `expected_output_contains`. "
+                    "Provide expected output substrings copied from the prompt or structural tokens (e.g. '5 passed')."
+                )
+            else:
+                invented = [s for s in non_empty_expected if not is_expected_value_grounded(s, task_prompt)]
+                if invented and task_prompt:
+                    issues.append(
+                        f"Check #{idx} (`{cmd}`) contains invented expected_output_contains {invented!r} not in the user prompt. "
+                        "Only copy expected values from the user prompt or use structural assertions."
+                    )
 
         lower_cmd = cmd.lower()
         if ("python " in lower_cmd or lower_cmd.startswith("python")) and "pytest" not in lower_cmd:
             has_deliverable_run_check = True
-        if "readme" in lower_cmd and non_empty_expected:
+        if "readme" in lower_cmd and not structural_file and non_empty_expected:
             has_readme_check = True
         if "pytest" in lower_cmd and non_empty_expected:
             has_pytest_check = True
@@ -137,8 +156,8 @@ def validate_runnable_checks(plan: Plan, task_prompt: str = "") -> list[str]:
         )
     if _README_TASK_RE.search(task_prompt) and not has_readme_check:
         issues.append(
-            "Task requires a README, but `runnable_checks` has no Windows check confirming README exists and is non-empty "
-            "(e.g., `type README.md` with expected text in `expected_output_contains`)."
+            "Task requires a README, but `runnable_checks` has no structural Windows check confirming README exists and is non-empty "
+            "(e.g., `type README.md` with `expected_output_contains: ['#']` or `[]`)."
         )
     if min_tests_required is not None:
         if not has_pytest_check:

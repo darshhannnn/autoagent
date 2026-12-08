@@ -763,10 +763,50 @@ def test_planner_rejects_unix_checks_and_empty_expected_output_then_retries(tmp_
         runnable_checks=[
             RunnableCheck(criterion="pytest", command="pytest wordstats", expected_output_contains=["5 passed"]),
             RunnableCheck(criterion="cli", command="python -m wordstats sample.txt", expected_output_contains=["hello: 3"]),
-            RunnableCheck(criterion="readme", command="type wordstats\\README.md", expected_output_contains=["wordstats"]),
+            RunnableCheck(criterion="readme", command="type wordstats\\README.md", expected_output_contains=["#"]),
         ],
     )
     assert validate_runnable_checks(complete_plan, full_prompt) == []
+
+    # README check requiring literal "README.md" inside file content must be rejected!
+    bad_readme_plan = Plan(
+        goal="Build wordstats",
+        success_criteria=["pytest", "cli", "readme"],
+        steps=[PlanStep(id=1, description="Build")],
+        runnable_checks=[
+            RunnableCheck(criterion="pytest", command="pytest wordstats", expected_output_contains=["5 passed"]),
+            RunnableCheck(criterion="cli", command="python -m wordstats sample.txt", expected_output_contains=["hello: 3"]),
+            RunnableCheck(criterion="readme", command="type README.md", expected_output_contains=["README.md"]),
+        ],
+    )
+    issues4 = validate_runnable_checks(bad_readme_plan, full_prompt)
+    assert any("filename" in i.lower() and "structural" in i.lower() for i in issues4)
+
+
+def test_structural_readme_check_passes_nonempty_and_fails_empty(tmp_path: Path):
+    from autoagent.safety import SafetyPolicy
+    from autoagent.tools import ToolContext
+    from autoagent.verifier import execute_runnable_checks
+
+    cfg = make_config(tmp_path)
+    reg = build_default_registry(cfg, include_extended=False)
+    ctx = ToolContext(config=cfg, safety=SafetyPolicy(cfg, workspace_root=cfg.workspace_path), workspace_root=cfg.workspace_path)
+
+    (cfg.workspace_path / "README.md").write_text("# WordStats\nCounts words.\n", encoding="utf-8")
+    chk = RunnableCheck(criterion="README exists", command="type README.md", expected_exit_code=0, expected_output_contains=["#"])
+    res_ok = execute_runnable_checks([chk], reg, ctx, task_prompt="Write a README.md")
+    assert res_ok[0].passed is True
+
+    # Even if an old/stubborn plan still passed expected_output_contains=["README.md"], structural check does not false-fail valid README
+    chk_fname = RunnableCheck(criterion="README exists", command="type README.md", expected_exit_code=0, expected_output_contains=["README.md"])
+    res_ok2 = execute_runnable_checks([chk_fname], reg, ctx, task_prompt="Write a README.md")
+    assert res_ok2[0].passed is True
+
+    # Empty README fails structural non-empty check
+    (cfg.workspace_path / "README.md").write_text("", encoding="utf-8")
+    res_empty = execute_runnable_checks([chk], reg, ctx, task_prompt="Write a README.md")
+    assert res_empty[0].passed is False
+    assert "empty" in res_empty[0].failure_reason.lower()
 
 
 def test_verifier_marks_invented_expected_output_unverified_and_blocks_done(tmp_path: Path):

@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Any
 
 from autoagent.models import ModelRouter
-from autoagent.planner import is_expected_value_grounded
+from autoagent.planner import is_expected_value_grounded, is_structural_file_check
 from autoagent.schemas import (
     CriterionCheck,
     Plan,
@@ -88,9 +88,16 @@ def execute_runnable_checks(
 
     results: list[RunnableCheckResult] = []
     for chk in checks:
+        structural_file = is_structural_file_check(chk.command)
+        # For structural README/file checks, never require the filename itself as content; verify exists & non-empty (+ optional '#')
+        effective_expected = (
+            [s for s in chk.expected_output_contains if s.strip() and not re.match(r"(?i)^readme(?:\.md)?$", s.strip())]
+            if structural_file
+            else [s for s in chk.expected_output_contains if s.strip()]
+        )
         ungrounded = (
-            [s for s in chk.expected_output_contains if s.strip() and not is_expected_value_grounded(s, task_prompt)]
-            if task_prompt
+            [s for s in effective_expected if not is_expected_value_grounded(s, task_prompt)]
+            if (task_prompt and not structural_file)
             else []
         )
         tool_res = registry.execute("run_shell", {"command": chk.command}, ctx)
@@ -105,8 +112,14 @@ def execute_runnable_checks(
         elif exit_code != chk.expected_exit_code:
             failures.append(f"Expected exit code {chk.expected_exit_code}, got {exit_code}")
 
+        if structural_file:
+            # Must be non-empty (run_shell reports '(exit code 0, no output)' when file is empty)
+            stripped = output.strip()
+            if not stripped or stripped.startswith("(exit code 0, no output)"):
+                failures.append("File exists but is empty")
+
         # Only enforce grounded expected_output_contains; invented guesses mark the check unverified
-        grounded_expected = [s for s in chk.expected_output_contains if s.strip() and s not in ungrounded]
+        grounded_expected = [s for s in effective_expected if s not in ungrounded]
         lower_out = output.lower()
         for expected_sub in grounded_expected:
             m_req = re.fullmatch(r"\s*(\d+)\s+passed\s*", expected_sub.lower())
