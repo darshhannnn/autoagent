@@ -485,12 +485,12 @@ def test_planner_emits_runnable_checks_and_e2e_instructions(tmp_path: Path):
 def test_verifier_runs_checks_in_sandbox_and_marks_unchecked_criteria_unverified(tmp_path: Path):
     cfg = make_config(tmp_path)
     plan = Plan(
-        goal="Create hello.py and README.md",
+        goal="Create hello.py with clean style",
         success_criteria=[
             "hello.py prints HELLO_EXECUTABLE",
-            "README.md is clear and concise",
+            "Code style is clear and concise",
         ],
-        steps=[PlanStep(id=1, description="Create hello.py and README.md")],
+        steps=[PlanStep(id=1, description="Create hello.py")],
         runnable_checks=[
             RunnableCheck(
                 criterion="hello.py prints HELLO_EXECUTABLE",
@@ -513,22 +513,17 @@ def test_verifier_runs_checks_in_sandbox_and_marks_unchecked_criteria_unverified
                             name="write_file",
                             arguments={"path": "hello.py", "content": "print('HELLO_EXECUTABLE')\n"},
                         ),
-                        ToolCall(
-                            id="w2",
-                            name="write_file",
-                            arguments={"path": "README.md", "content": "# Hello\n"},
-                        ),
                     ],
                     total_tokens=10,
                 ),
-                ModelResponse(model="mock-exec", content="Created hello.py and README.md.", total_tokens=10),
+                ModelResponse(model="mock-exec", content="Created hello.py.", total_tokens=10),
             ],
             "critic": [VerificationResult(passed=True, summary="All checks passed")],
         },
     )
 
     agent = AutonomousAgent(cfg, router=router, registry=build_default_registry(cfg, include_extended=False))
-    res = agent.run("Create hello.py and README.md", task_id="task_exec_verify")
+    res = agent.run("Create hello.py with clean style", task_id="task_exec_verify")
 
     assert res.status == TaskStatus.DONE
     assert res.verification is not None
@@ -536,11 +531,11 @@ def test_verifier_runs_checks_in_sandbox_and_marks_unchecked_criteria_unverified
     assert res.verification.check_results[0].passed is True
     statuses = {c.criterion: c.effective_status for c in res.verification.criteria_results}
     assert statuses["hello.py prints HELLO_EXECUTABLE"] == "passed"
-    assert statuses["README.md is clear and concise"] == "unverified"
+    assert statuses["Code style is clear and concise"] == "unverified"
 
     report = res.report_path.read_text(encoding="utf-8")  # type: ignore[union-attr]
     assert "[PASS] hello.py prints HELLO_EXECUTABLE" in report
-    assert "[UNVERIFIED] README.md is clear and concise" in report
+    assert "[UNVERIFIED] Code style is clear and concise" in report
     assert "### Executable Checks" in report
     assert "`python hello.py`" in report
 
@@ -723,3 +718,30 @@ def test_planner_rejects_unix_checks_and_empty_expected_output_then_retries(tmp_
     assert "Unix-only" in router.calls[1][1][-1]["content"]
     assert result_plan.runnable_checks[1].command == "python -m wordstats sample.txt"
     assert any(e.get("event") == "planner_checks_rejected" for e in audit_events)
+
+    # Verify README and minimum test count ("at least 5 cases") rules
+    full_prompt = "Create a CLI in workspace/wordstats with pytest tests with at least 5 cases and write a README.md."
+    missing_readme_and_count = Plan(
+        goal="Build wordstats",
+        success_criteria=["works"],
+        steps=[PlanStep(id=1, description="Build")],
+        runnable_checks=[
+            RunnableCheck(criterion="pytest", command="pytest wordstats", expected_output_contains=["passed"]),
+            RunnableCheck(criterion="cli", command="python -m wordstats sample.txt", expected_output_contains=["hello: 3"]),
+        ],
+    )
+    issues2 = validate_runnable_checks(missing_readme_and_count, full_prompt)
+    assert any("README" in i for i in issues2)
+    assert any("5 passed" in i for i in issues2)
+
+    complete_plan = Plan(
+        goal="Build wordstats",
+        success_criteria=["pytest", "cli", "readme"],
+        steps=[PlanStep(id=1, description="Build")],
+        runnable_checks=[
+            RunnableCheck(criterion="pytest", command="pytest wordstats", expected_output_contains=["5 passed"]),
+            RunnableCheck(criterion="cli", command="python -m wordstats sample.txt", expected_output_contains=["hello: 3"]),
+            RunnableCheck(criterion="readme", command="type wordstats\\README.md", expected_output_contains=["wordstats"]),
+        ],
+    )
+    assert validate_runnable_checks(complete_plan, full_prompt) == []

@@ -99,7 +99,15 @@ def execute_runnable_checks(
 
         lower_out = output.lower()
         for expected_sub in chk.expected_output_contains:
-            if expected_sub.lower() not in lower_out:
+            # Support minimum pytest pass counts: "5 passed" succeeds when >= 5 tests pass (e.g. "6 passed")
+            m_req = re.fullmatch(r"\s*(\d+)\s+passed\s*", expected_sub.lower())
+            if m_req and "pytest" in chk.command.lower():
+                req_n = int(m_req.group(1))
+                m_act = re.search(r"(\d+)\s+passed", lower_out)
+                if not m_act or int(m_act.group(1)) < req_n:
+                    actual_str = m_act.group(1) if m_act else "0"
+                    failures.append(f"Expected at least {req_n} passed tests, got {actual_str}")
+            elif expected_sub.lower() not in lower_out:
                 failures.append(f"Expected output substring {expected_sub!r} not found in output")
 
         passed = len(failures) == 0

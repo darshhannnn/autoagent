@@ -81,6 +81,7 @@ def benchmark_model(model_name: str, *, config_path: Path) -> dict[str, Any]:
             "validation_ok": len(issues) == 0,
             "retried": retried,
             "check_cmds": [c.command for c in plan.runnable_checks],
+            "plan": plan.model_dump(),
             "issues": issues,
         }
     except Exception as exc:
@@ -103,12 +104,20 @@ def benchmark_model(model_name: str, *, config_path: Path) -> dict[str, Any]:
 
 
 def main() -> int:
+    import argparse
+    import json
+
+    parser = argparse.ArgumentParser(description="Benchmark local Ollama models as Planner.")
+    parser.add_argument("--models", nargs="+", default=MODELS, help="Models to benchmark")
+    parser.add_argument("--show-plan", action="store_true", help="Print the full JSON plan for each model")
+    args = parser.parse_args()
+
     os.environ["OLLAMA_MAX_LOADED_MODELS"] = "1"
     cfg_path = ROOT / "config.yaml"
     console = Console()
     rows: list[dict[str, Any]] = []
 
-    for m in MODELS:
+    for m in args.models:
         console.print(f"[cyan]Benchmarking planner model:[/] [bold]{m}[/] ...")
         row = benchmark_model(m, config_path=cfg_path)
         rows.append(row)
@@ -117,6 +126,8 @@ def main() -> int:
             f"steps={row['steps']} | checks={row['checks']} | cli_check={row['has_cli_check']} | "
             f"valid={row['validation_ok']} | retried={row['retried']}"
         )
+        if args.show_plan and row.get("plan"):
+            console.print(json.dumps(row["plan"], indent=2))
 
     table = Table(title="Local Planner Benchmark (Fixed wordstats Prompt)")
     table.add_column("Model", style="bold")

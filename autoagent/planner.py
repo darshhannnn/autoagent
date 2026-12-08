@@ -17,7 +17,10 @@ Rules:
 - Working directory (cwd) is ALREADY `workspace/`. NEVER prefix file paths or commands with `workspace/` (use `wordstats/cli.py`, `pytest wordstats`, `python -m wordstats sample.txt`).
 - For Python CLI projects, include `__init__.py` and `__main__.py` inside the package so `python -m <pkg> <args>` works from cwd.
 - MANDATORY END-TO-END STEP: Always include a step that creates a real sample input file (if applicable) and runs the real CLI / script entry point on it, plus runs `pytest` when tests exist.
-- MANDATORY RUNNABLE CHECKS: Populate `runnable_checks` with concrete Windows commands (`pytest ...`, `python -m <pkg> <args>`, `python <script>.py` — NEVER `python -c` or `test -f`). Every check MUST specify non-empty `expected_output_contains` substrings proving real behavior (exit code 0 alone is rejected).
+- MANDATORY RUNNABLE CHECKS: Populate `runnable_checks` with concrete Windows commands (`pytest ...`, `python -m <pkg> <args>`, `python <script>.py`, `type <path>\\README.md` — NEVER `python -c` or `test -f`). Every check MUST specify non-empty `expected_output_contains` substrings (exit code 0 alone is rejected):
+  - If the prompt mentions a CLI / entry point: include a check running it on real sample input (e.g., `python -m wordstats sample.txt`) with expected output lines (e.g., `["hello: 3", "world: 2"]`).
+  - If the prompt mentions pytest / tests with at least N cases: include a `pytest` check with `expected_output_contains` including `"<N> passed"` (e.g., `["5 passed"]`).
+  - If the prompt mentions a README: include a Windows check verifying it exists and is non-empty (e.g., `type wordstats\\README.md` with expected heading/keyword substring).
 - Only reference tools from the available tools list.
 """
 
@@ -27,12 +30,20 @@ _UNIX_ONLY_CMD_RE = re.compile(
 _PYTHON_INLINE_CHECK_RE = re.compile(r"(?i)\bpython3?(?:\.exe)?\s+(?:[^\s]+\s+)*-c(?:\s|$|['\"])")
 _WORKSPACE_PREFIX_RE = re.compile(r"(?i)(?:^|\s|['\"])workspace[/\\]")
 _CLI_TASK_RE = re.compile(r"(?i)\b(cli|entry\s*point|command[- ]line)\b")
+_README_TASK_RE = re.compile(r"(?i)\breadme(?:\.md)?\b")
+_MIN_TESTS_TASK_RE = re.compile(r"(?i)(?:pytest|tests?).*?at\s+least\s+(\d+)|at\s+least\s+(\d+)\s+(?:test|case)")
 
 
 def validate_runnable_checks(plan: Plan, task_prompt: str = "") -> list[str]:
-    """Validate planned runnable_checks for Windows compatibility and meaningful output assertions."""
+    """Validate planned runnable_checks for Windows compatibility and full deliverable coverage."""
     issues: list[str] = []
     has_deliverable_run_check = False
+    has_readme_check = False
+    has_pytest_check = False
+    has_pytest_count_assert = False
+
+    min_tests_match = _MIN_TESTS_TASK_RE.search(task_prompt)
+    min_tests_required = int(min_tests_match.group(1) or min_tests_match.group(2)) if min_tests_match else None
 
     for idx, chk in enumerate(plan.runnable_checks, start=1):
         cmd = chk.command.strip()
@@ -42,7 +53,7 @@ def validate_runnable_checks(plan: Plan, task_prompt: str = "") -> list[str]:
         if _UNIX_ONLY_CMD_RE.search(cmd):
             issues.append(
                 f"Check #{idx} uses a Unix-only command (`{cmd}`), which fails on Windows. "
-                "Use Windows-compatible commands like `python ...` or `pytest ...`."
+                "Use Windows-compatible commands like `python ...`, `pytest ...`, or `type ...`."
             )
         if _PYTHON_INLINE_CHECK_RE.search(cmd):
             issues.append(
@@ -52,20 +63,46 @@ def validate_runnable_checks(plan: Plan, task_prompt: str = "") -> list[str]:
             issues.append(
                 f"Check #{idx} prefixes a path with `workspace/` (`{cmd}`). cwd is already workspace/; omit `workspace/`."
             )
-        if not chk.expected_output_contains or not any(s.strip() for s in chk.expected_output_contains):
+        non_empty_expected = [s.strip() for s in chk.expected_output_contains if s.strip()]
+        if not non_empty_expected:
             issues.append(
                 f"Check #{idx} (`{cmd}`) has empty `expected_output_contains`. "
                 "Provide at least one expected output substring to prove real behavior."
             )
+
         lower_cmd = cmd.lower()
         if ("python " in lower_cmd or lower_cmd.startswith("python")) and "pytest" not in lower_cmd:
             has_deliverable_run_check = True
+        if "readme" in lower_cmd and non_empty_expected:
+            has_readme_check = True
+        if "pytest" in lower_cmd and non_empty_expected:
+            has_pytest_check = True
+            if min_tests_required is not None:
+                for sub in non_empty_expected:
+                    m = re.search(r"(\d+)\s+passed", sub.lower())
+                    if m and int(m.group(1)) >= min_tests_required:
+                        has_pytest_count_assert = True
 
     if _CLI_TASK_RE.search(task_prompt) and not has_deliverable_run_check:
         issues.append(
             "Task requires a CLI / entry point, but `runnable_checks` has no end-to-end command running the CLI "
             "(e.g., `python -m <package> sample.txt`) with non-empty `expected_output_contains`."
         )
+    if _README_TASK_RE.search(task_prompt) and not has_readme_check:
+        issues.append(
+            "Task requires a README, but `runnable_checks` has no Windows check confirming README exists and is non-empty "
+            "(e.g., `type <pkg>\\README.md` with expected heading/text in `expected_output_contains`)."
+        )
+    if min_tests_required is not None:
+        if not has_pytest_check:
+            issues.append(
+                f"Task requires at least {min_tests_required} tests, but `runnable_checks` has no `pytest` check."
+            )
+        elif not has_pytest_count_assert:
+            issues.append(
+                f"Task requires at least {min_tests_required} tests; include `\"{min_tests_required} passed\"` "
+                "in the `pytest` check's `expected_output_contains`."
+            )
     return issues
 
 
