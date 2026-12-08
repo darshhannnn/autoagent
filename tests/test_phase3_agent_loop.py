@@ -1566,3 +1566,60 @@ def test_report_citation_provenance_verbatim_and_structure_checks(tmp_path: Path
     assert res_short["report-check:headings:report.md"].passed is False
     assert res_short["report-check:word-count:report.md"].passed is False
     assert res_short["report-check:sources-count:report.md"].passed is False
+
+
+def test_framework_auto_generates_sources_section_and_enforces_min_fetched_count(tmp_path: Path):
+    """write_file on report.md replaces/generates ## Sources from actually fetched URLs; <5 fetched fails check."""
+    from autoagent.safety import AuditLogger, SafetyPolicy
+    from autoagent.tools import ToolContext
+    from autoagent.verifier import run_report_provenance_and_structure_checks
+
+    cfg = make_config(tmp_path)
+    reg = build_default_registry(cfg, include_extended=False)
+    audit = AuditLogger(cfg.data_path / "tasks" / "t_src" / "audit.jsonl", task_id="t_src")
+    ctx = ToolContext(
+        config=cfg,
+        safety=SafetyPolicy(cfg, workspace_root=cfg.workspace_path),
+        workspace_root=cfg.workspace_path,
+        audit_logger=audit,
+    )
+
+    # Only 3 URLs actually fetched via fetch_url
+    for i in range(1, 4):
+        audit.log(
+            {
+                "event": "tool_call",
+                "tool": "fetch_url",
+                "success": True,
+                "final_url": f"https://real.example.org/p{i}",
+                "source_summary": f"Summary for page {i}.",
+            }
+        )
+
+    # Model attempts to pad ## Sources with fake URLs -> framework overwrites ## Sources with only the 3 real URLs!
+    res = reg.execute(
+        "write_file",
+        {
+            "path": "report.md",
+            "content": (
+                "## Summary\nBody text.\n\n"
+                "## Sources\n- https://fake.invalid/1\n- https://fake.invalid/2\n- https://fake.invalid/3\n"
+                "- https://fake.invalid/4\n- https://fake.invalid/5\n"
+            ),
+        },
+        ctx,
+    )
+    assert res.success
+    written = (cfg.workspace_path / "report.md").read_text(encoding="utf-8")
+    assert "fake.invalid" not in written
+    assert "https://real.example.org/p1" in written
+    assert "https://real.example.org/p3" in written
+
+    # Check fails because only 3 distinct fetched sources (<5), forcing more fetches
+    prompt = (
+        'Write report.md with "## Summary" and "## Sources". '
+        "List at least 5 distinct source URLs that you actually fetched."
+    )
+    chks = {r.command: r for r in run_report_provenance_and_structure_checks(cfg.workspace_path, prompt, audit.log_path)}
+    assert chks["report-check:sources-count:report.md"].passed is False
+    assert "Fetch 2 more" in chks["report-check:sources-count:report.md"].failure_reason

@@ -305,7 +305,7 @@ def run_report_provenance_and_structure_checks(
             )
         )
 
-    # 3. Minimum distinct source URLs under ## Sources
+    # 3. Minimum distinct source URLs under ## Sources (and actually fetched via fetch_url)
     all_report_urls = _extract_urls(text)
     m_src = _MIN_SOURCES_RE.search(task_prompt)
     if m_src:
@@ -313,19 +313,32 @@ def run_report_provenance_and_structure_checks(
         sources_section = _extract_sources_section(text)
         source_urls = _extract_urls(sources_section) if sources_section else []
         distinct_source_urls = list(dict.fromkeys(_normalize_url(u) for u in source_urls))
-        enough = len(distinct_source_urls) >= min_sources
+        _, fetched_norm_for_count, _ = _load_audit_web_provenance(audit_log_path)
+        must_be_fetched = bool(_MUST_BE_FETCHED_RE.search(task_prompt))
+        if must_be_fetched and len(fetched_norm_for_count) < min_sources:
+            needed = min_sources - len(fetched_norm_for_count)
+            enough = False
+            src_reason = (
+                f"Only {len(fetched_norm_for_count)} distinct URL(s) were actually fetched via fetch_url; "
+                f"need at least {min_sources}. Fetch {needed} more distinct URL(s) from web_search "
+                "(replace failed fetches instead of padding)."
+            )
+        elif len(distinct_source_urls) < min_sources:
+            enough = False
+            src_reason = (
+                f"Found only {len(distinct_source_urls)} distinct URL(s) under ## Sources; need at least {min_sources}"
+            )
+        else:
+            enough = True
+            src_reason = ""
         results.append(
             RunnableCheckResult(
                 criterion=f"At least {min_sources} distinct source URLs listed under ## Sources",
                 command=f"report-check:sources-count:{rel_report}",
                 passed=enough,
                 exit_code=0 if enough else 1,
-                output_preview=f"distinct_sources={len(distinct_source_urls)} (required >= {min_sources})",
-                failure_reason=(
-                    ""
-                    if enough
-                    else f"Found only {len(distinct_source_urls)} distinct URL(s) under ## Sources; need at least {min_sources}"
-                ),
+                output_preview=f"distinct_sources={len(distinct_source_urls)}, fetched={len(fetched_norm_for_count)} (required >= {min_sources})",
+                failure_reason=src_reason,
             )
         )
 

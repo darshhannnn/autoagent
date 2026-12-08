@@ -5,6 +5,7 @@ from __future__ import annotations
 import ast
 import difflib
 import fnmatch
+import json
 import re
 import shutil
 import subprocess
@@ -161,6 +162,66 @@ def _format_normalized_path_note(raw_path: str, norm_rel: str) -> str:
     return ""
 
 
+def _load_fetched_sources_from_audit(audit_log_path: Path | None) -> list[tuple[str, str]]:
+    """Return ordered, deduplicated (url, one_line_description) pairs for URLs actually fetched via fetch_url."""
+    if audit_log_path is None or not audit_log_path.exists():
+        return []
+    sources: list[tuple[str, str]] = []
+    seen_norm: set[str] = set()
+    for line in audit_log_path.read_text(encoding="utf-8", errors="replace").splitlines():
+        if not line.strip():
+            continue
+        try:
+            ev = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if ev.get("event") != "tool_call" or ev.get("tool") != "fetch_url" or not ev.get("success"):
+            continue
+        url = str(
+            ev.get("final_url")
+            or ev.get("requested_url")
+            or ((ev.get("arguments") or {}).get("url") if isinstance(ev.get("arguments"), dict) else "")
+            or ""
+        ).strip()
+        if not url:
+            continue
+        norm = url.split("#", 1)[0].rstrip("/").lower()
+        if norm in seen_norm:
+            continue
+        seen_norm.add(norm)
+        desc = str(ev.get("source_summary") or "").strip()
+        if not desc:
+            preview = str(ev.get("output_preview") or "").splitlines()
+            desc = next((ln.strip().lstrip("-# ") for ln in preview if len(ln.strip()) >= 20), "Fetched web source.")
+        desc = re.sub(r"\s+", " ", desc).strip()[:140]
+        sources.append((url, desc))
+    return sources
+
+
+def inject_framework_sources(content: str, audit_log_path: Path | None) -> tuple[str, int]:
+    """Strip any model-authored '## Sources' section and append framework-generated '## Sources' from fetched URLs."""
+    fetched = _load_fetched_sources_from_audit(audit_log_path)
+    if not fetched:
+        return content, 0
+
+    # Remove any model-written ## Sources section (preserving any unrelated sections before/after)
+    m = re.search(r"(?im)^##\s+sources\s*$", content)
+    if m:
+        before = content[: m.start()].rstrip()
+        after_start = m.end()
+        next_h = re.search(r"(?m)^##\s+", content[after_start:])
+        after = content[after_start + next_h.start() :].strip() if next_h else ""
+        body = f"{before}\n\n{after}".strip() if after else before
+    else:
+        body = content.rstrip()
+
+    lines = ["## Sources", ""]
+    for url, desc in fetched:
+        lines.append(f"- {url} — {desc}")
+    sources_block = "\n".join(lines) + "\n"
+    return (body + "\n\n" + sources_block) if body else sources_block, len(fetched)
+
+
 @tool
 def write_file(path: str, content: str, ctx: ToolContext | None = None) -> ToolResult:
     """Create or overwrite a text file inside the workspace. Parent directories are created automatically.
@@ -190,13 +251,23 @@ def write_file(path: str, content: str, ctx: ToolContext | None = None) -> ToolR
         elif content.count("\\n") >= 2:
             content = candidate
 
+    sources_note = ""
+    if target.name.lower() == "report.md" and ctx.audit_logger is not None:
+        content, n_fetched = inject_framework_sources(content, ctx.audit_logger.log_path)
+        if n_fetched > 0:
+            sources_note = (
+                f" [Framework auto-generated '## Sources' from {n_fetched} actually fetched URL(s); "
+                "do not type URLs manually.]"
+            )
+
     target.write_text(content, encoding="utf-8")
     ctx.record_file_changed(target)
 
     norm_rel = target.relative_to(ctx.workspace_root).as_posix()
     note = _format_normalized_path_note(path, norm_rel)
-    msg = f"Wrote {len(content)} characters to {norm_rel}{note}" + _check_python_syntax_and_imports(
-        ctx.workspace_root, target, content
+    msg = (
+        f"Wrote {len(content)} characters to {norm_rel}{note}{sources_note}"
+        + _check_python_syntax_and_imports(ctx.workspace_root, target, content)
     )
     return ToolResult(
         tool_name="write_file",
@@ -271,13 +342,19 @@ def edit_file(
         )
 
     updated = original.replace(old_str, new_str, 1)
+    sources_note = ""
+    if file_path.name.lower() == "report.md" and ctx.audit_logger is not None:
+        updated, n_fetched = inject_framework_sources(updated, ctx.audit_logger.log_path)
+        if n_fetched > 0:
+            sources_note = f" [Framework refreshed '## Sources' from {n_fetched} actually fetched URL(s).]"
     file_path.write_text(updated, encoding="utf-8")
     ctx.record_file_changed(file_path)
 
     norm_rel = file_path.relative_to(ctx.workspace_root).as_posix()
     note = _format_normalized_path_note(path, norm_rel)
-    msg = f"Successfully edited {norm_rel}{note}" + _check_python_syntax_and_imports(
-        ctx.workspace_root, file_path, updated
+    msg = (
+        f"Successfully edited {norm_rel}{note}{sources_note}"
+        + _check_python_syntax_and_imports(ctx.workspace_root, file_path, updated)
     )
     return ToolResult(
         tool_name="edit_file",
