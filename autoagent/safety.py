@@ -177,7 +177,10 @@ _SCRUBBED_ENV_ALLOWLIST = (
 )
 
 
-def build_scrubbed_env(python_bin_dir: Path | None = None) -> dict[str, str]:
+def build_scrubbed_env(
+    python_bin_dir: Path | None = None,
+    workspace_root: Path | None = None,
+) -> dict[str, str]:
     """Build a minimal allowlisted environment for subprocesses, stripping tokens/API keys/secrets."""
     clean: dict[str, str] = {}
     # Match case-insensitively on Windows while preserving canonical uppercase keys
@@ -190,6 +193,9 @@ def build_scrubbed_env(python_bin_dir: Path | None = None) -> dict[str, str]:
         bin_str = str(python_bin_dir.resolve())
         existing_path = clean.get("PATH", "")
         clean["PATH"] = f"{bin_str}{os.pathsep}{existing_path}" if existing_path else bin_str
+
+    if workspace_root is not None:
+        clean["PYTHONPATH"] = str(workspace_root.resolve())
 
     clean["PYTHONIOENCODING"] = "utf-8"
     clean["PYTHONUTF8"] = "1"

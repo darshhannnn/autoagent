@@ -296,6 +296,38 @@ def test_subprocesses_run_with_scrubbed_env_and_workspace_cwd(env, monkeypatch: 
     assert "CUSTOM_SECRET_TOKEN=MISSING" in r_sh.output
 
 
+def test_pytest_rewrite_rootdir_and_pythonpath(tmp_path: Path):
+    from autoagent.tools.shell import normalize_pytest_command
+
+    assert normalize_pytest_command("pytest") == "python -m pytest --rootdir=."
+    assert normalize_pytest_command("pytest tests/test_a.py -v") == "python -m pytest --rootdir=. tests/test_a.py -v"
+    assert normalize_pytest_command("python -m pytest -q") == "python -m pytest --rootdir=. -q"
+    assert normalize_pytest_command("pytest --rootdir=sub") == "python -m pytest --rootdir=sub"
+
+    # Put a parent pyproject.toml above workspace/ to verify pytest still uses workspace rootdir + PYTHONPATH!
+    (tmp_path / "pyproject.toml").write_text("[tool.pytest.ini_options]\ntestpaths = ['nonexistent_parent']\n", encoding="utf-8")
+    ws = tmp_path / "workspace"
+    (ws / "mypkg").mkdir(parents=True)
+    (ws / "tests").mkdir(parents=True)
+    (ws / "mypkg" / "__init__.py").write_text("", encoding="utf-8")
+    (ws / "mypkg" / "core.py").write_text("def double(n: int) -> int:\n    return n * 2\n", encoding="utf-8")
+    (ws / "tests" / "test_core.py").write_text(
+        "from mypkg.core import double\n\ndef test_double():\n    assert double(21) == 42\n",
+        encoding="utf-8",
+    )
+
+    cfg = AppConfig()
+    cfg.workspace.root = str(ws)
+    cfg.workspace.data_dir = str(tmp_path / "data")
+    reg = build_default_registry(cfg, include_extended=False)
+    ctx = ToolContext(config=cfg, safety=SafetyPolicy(cfg, workspace_root=ws), workspace_root=ws)
+
+    res = reg.execute("run_shell", {"command": "pytest"}, ctx)
+    assert res.success, f"pytest failed: {res.error}\n{res.output}"
+    assert "1 passed" in res.output
+    assert str(ws.resolve()).lower() in res.output.lower()
+
+
 def test_budget_tracker_and_loop_detector():
     fake_time = [0.0]
     bt = BudgetTracker(max_steps=2, max_time_seconds=10.0, max_tokens=100, clock=lambda: fake_time[0])

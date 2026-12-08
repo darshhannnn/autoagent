@@ -34,7 +34,7 @@ def python_exec(code: str, timeout: int | None = None, ctx: ToolContext | None =
             )
 
     effective_timeout = float(timeout) if timeout is not None else ctx.config.safety.python_timeout_seconds
-    env = build_scrubbed_env(Path(sys.executable).resolve().parent)
+    env = build_scrubbed_env(Path(sys.executable).resolve().parent, workspace_root=ctx.workspace_root)
 
     tmp_path: Path | None = None
     try:

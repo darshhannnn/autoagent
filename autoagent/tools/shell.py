@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -10,6 +11,27 @@ from pathlib import Path
 from autoagent.safety import build_scrubbed_env
 from autoagent.schemas import ToolResult
 from autoagent.tools import ToolContext, tool
+
+_LEADING_PYTEST_RE = re.compile(r"(?i)^\s*pytest(?:\.exe)?(?=\s|$)(.*)$")
+_PYTHON_M_PYTEST_RE = re.compile(r"(?i)^\s*(python3?(?:\.exe)?\s+-m\s+pytest)(?=\s|$)(.*)$")
+
+
+def normalize_pytest_command(command: str) -> str:
+    """Rewrite a leading `pytest` to `python -m pytest` and add `--rootdir=.` if missing."""
+    cmd = command.strip()
+    m_bare = _LEADING_PYTEST_RE.match(cmd)
+    if m_bare:
+        rest = m_bare.group(1)
+        if "--rootdir" not in rest.lower():
+            return f"python -m pytest --rootdir=.{rest}"
+        return f"python -m pytest{rest}"
+
+    m_mod = _PYTHON_M_PYTEST_RE.match(cmd)
+    if m_mod:
+        prefix, rest = m_mod.group(1), m_mod.group(2)
+        if "--rootdir" not in rest.lower():
+            return f"{prefix} --rootdir=.{rest}"
+    return cmd
 
 
 @tool
@@ -37,11 +59,12 @@ def run_shell(command: str, timeout: int | None = None, ctx: ToolContext | None 
             )
 
     effective_timeout = float(timeout) if timeout is not None else ctx.config.safety.shell_timeout_seconds
-    env = build_scrubbed_env(Path(sys.executable).resolve().parent)
+    env = build_scrubbed_env(Path(sys.executable).resolve().parent, workspace_root=ctx.workspace_root)
+    exec_command = normalize_pytest_command(command)
 
     try:
         proc = subprocess.run(
-            command,
+            exec_command,
             shell=True,
             cwd=str(ctx.workspace_root.resolve()),
             env=env,
