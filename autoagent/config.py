@@ -52,7 +52,7 @@ class WorkspaceConfig(BaseModel):
 
 class BudgetsConfig(BaseModel):
     max_steps: int = 25
-    max_time_seconds: float = 600.0
+    max_time_seconds: float = 1200.0
     max_tokens: int = 120_000
     max_replans: int = 3
     loop_detection_threshold: int = 3

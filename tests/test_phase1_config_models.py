@@ -36,6 +36,8 @@ def test_load_default_config():
     assert cfg.models.roles["coder"][0] == "qwen2.5-coder:7b"
     assert cfg.models.roles["summarizer"] == ["gemma3:1b-it-qat"]
     assert "gpt-oss:20b" in cfg.models.avoid_models
+    assert cfg.budgets.max_time_seconds == 1200.0
+    assert cfg.budgets.max_steps == 25
 
 
 def test_config_normalizes_localhost(tmp_path: Path):
