@@ -1,21 +1,30 @@
-"""Independent verification step checking results against explicit success criteria."""
+"""Independent executable verification checking results via sandboxed runnable checks and critic review."""
 
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 from typing import Any
 
 from autoagent.models import ModelRouter
-from autoagent.schemas import Plan, VerificationResult
+from autoagent.schemas import (
+    CriterionCheck,
+    Plan,
+    RunnableCheck,
+    RunnableCheckResult,
+    VerificationResult,
+)
+from autoagent.tools import ToolContext, ToolRegistry
 
 _VERIFIER_SYSTEM = """You are the Critic/Verifier for autoagent.
-Your job is to rigorously verify whether the executed steps and actual files on disk satisfy ALL of the plan's success_criteria and the original user task.
+Your job is to rigorously verify whether the executed steps, runnable check outputs, and actual files on disk satisfy ALL of the plan's success_criteria and the original user task.
 
 Rules:
-- Base your judgment on concrete evidence (tool outputs, exit codes, actual workspace files and snippets).
-- Mark `passed: true` ONLY if every success criterion is genuinely met.
-- If any criterion is not met, set `passed: false`, list what is missing in `missing_or_failed`, and provide a clear `suggested_fix`.
+- Base your judgment primarily on EXECUTED RUNNABLE CHECK OUTPUTS (actual commands, exit codes, and stdout/stderr).
+- File inspection alone NEVER counts as proof when a runnable check failed or was not executed.
+- Mark `passed: true` ONLY if every executed check passed AND every success criterion is genuinely met.
+- If any check failed or any criterion is not met, set `passed: false`, list what failed in `missing_or_failed`, and provide a concrete `suggested_fix`.
 - Return ONLY JSON matching the VerificationResult schema.
 """
 
@@ -47,11 +56,140 @@ def collect_workspace_snapshot(workspace_root: Path, files_changed: list[str], m
     return "\n".join(lines)
 
 
+_WORD_RE = re.compile(r"[a-z0-9_]{3,}")
+
+
+def _criterion_matches(criterion: str, check_criterion: str) -> bool:
+    c1 = criterion.strip().lower()
+    c2 = check_criterion.strip().lower()
+    if not c1 or not c2:
+        return False
+    if c1 == c2 or c1 in c2 or c2 in c1:
+        return True
+    t1 = set(_WORD_RE.findall(c1))
+    t2 = set(_WORD_RE.findall(c2))
+    if not t1 or not t2:
+        return False
+    overlap = len(t1 & t2)
+    return overlap >= max(2, min(len(t1), len(t2)) // 2)
+
+
+def execute_runnable_checks(
+    checks: list[RunnableCheck],
+    registry: ToolRegistry | None,
+    ctx: ToolContext | None,
+) -> list[RunnableCheckResult]:
+    """Execute planned runnable checks through the sandboxed run_shell tool."""
+    if not checks or registry is None or ctx is None:
+        return []
+
+    results: list[RunnableCheckResult] = []
+    for chk in checks:
+        tool_res = registry.execute("run_shell", {"command": chk.command}, ctx)
+        raw_exit = tool_res.metadata.get("exit_code")
+        exit_code = int(raw_exit) if raw_exit is not None else (0 if tool_res.success else 1)
+        output = tool_res.output or ""
+        combined = f"{output}\n{tool_res.error}".strip()
+
+        failures: list[str] = []
+        if not tool_res.success and chk.expected_exit_code == 0:
+            failures.append(tool_res.error or f"Command exited with code {exit_code}")
+        elif exit_code != chk.expected_exit_code:
+            failures.append(f"Expected exit code {chk.expected_exit_code}, got {exit_code}")
+
+        lower_out = output.lower()
+        for expected_sub in chk.expected_output_contains:
+            if expected_sub.lower() not in lower_out:
+                failures.append(f"Expected output substring {expected_sub!r} not found in output")
+
+        passed = len(failures) == 0
+        results.append(
+            RunnableCheckResult(
+                criterion=chk.criterion,
+                command=chk.command,
+                passed=passed,
+                exit_code=exit_code,
+                output_preview=combined[:800],
+                failure_reason="; ".join(failures),
+            )
+        )
+    return results
+
+
 class Verifier:
-    """Verifies task completion via the 'critic' model role."""
+    """Verifies task completion by running planned sandboxed checks plus critic evaluation."""
 
     def __init__(self, router: ModelRouter):
         self.router = router
+
+    def _reconcile_verdict(
+        self,
+        plan: Plan,
+        critic_result: VerificationResult,
+        check_results: list[RunnableCheckResult],
+    ) -> VerificationResult:
+        """Deterministically enforce runnable check outcomes and flag unchecked criteria as unverified."""
+        critic_result.check_results = list(check_results)
+
+        # Build reconciled per-criterion results covering all plan.success_criteria
+        existing_by_crit = {c.criterion.strip().lower(): c for c in critic_result.criteria_results}
+        reconciled: list[CriterionCheck] = []
+
+        for crit in plan.success_criteria:
+            matching_checks = [cr for cr in check_results if _criterion_matches(crit, cr.criterion)]
+            prior = existing_by_crit.get(crit.strip().lower())
+
+            if matching_checks:
+                all_ok = all(mc.passed for mc in matching_checks)
+                cmds = ", ".join(f"`{mc.command}` (exit={mc.exit_code})" for mc in matching_checks)
+                if all_ok:
+                    evidence = f"Verified by runnable check(s): {cmds}"
+                    reconciled.append(
+                        CriterionCheck(criterion=crit, passed=True, status="passed", evidence=evidence)
+                    )
+                else:
+                    reasons = "; ".join(
+                        f"`{mc.command}` failed: {mc.failure_reason}" for mc in matching_checks if not mc.passed
+                    )
+                    reconciled.append(
+                        CriterionCheck(criterion=crit, passed=False, status="failed", evidence=reasons)
+                    )
+            else:
+                # No runnable check covered this criterion -> explicitly flag as 'unverified'
+                base_ev = prior.evidence if prior and prior.evidence else "Inspected via logs/files only"
+                passed_flag = prior.passed if prior is not None else critic_result.passed
+                reconciled.append(
+                    CriterionCheck(
+                        criterion=crit,
+                        passed=passed_flag,
+                        status="unverified",
+                        evidence=f"{base_ev} (unverified: no runnable check executed)",
+                    )
+                )
+
+        critic_result.criteria_results = reconciled
+
+        # HARD GATE: Any failed runnable check prevents marking the task done, even if critic claimed passed=True.
+        failed_checks = [cr for cr in check_results if not cr.passed]
+        if failed_checks:
+            critic_result.passed = False
+            fail_summaries = [
+                f"Check `{fc.command}` failed ({fc.failure_reason}). Output: {fc.output_preview[:250]}"
+                for fc in failed_checks
+            ]
+            for fs in fail_summaries:
+                if fs not in critic_result.missing_or_failed:
+                    critic_result.missing_or_failed.append(fs)
+            if not critic_result.summary or "all success criteria" in critic_result.summary.lower():
+                critic_result.summary = (
+                    f"{len(failed_checks)} of {len(check_results)} executable verification check(s) failed."
+                )
+            if not critic_result.suggested_fix:
+                critic_result.suggested_fix = "Fix the code/entry point so all runnable checks pass: " + "; ".join(
+                    fail_summaries
+                )
+
+        return critic_result
 
     def verify(
         self,
@@ -60,20 +198,31 @@ class Verifier:
         step_results: list[dict[str, Any]],
         workspace_root: Path,
         files_changed: list[str],
+        *,
+        registry: ToolRegistry | None = None,
+        ctx: ToolContext | None = None,
     ) -> tuple[VerificationResult, int]:
+        check_results = execute_runnable_checks(plan.runnable_checks, registry, ctx)
         snapshot = collect_workspace_snapshot(workspace_root, files_changed)
         criteria_block = "\n".join(f"- {c}" for c in plan.success_criteria)
+        checks_block = (
+            json.dumps([cr.model_dump() for cr in check_results], indent=2)
+            if check_results
+            else "(none executed)"
+        )
         user_content = (
             f"Original Task:\n{task_prompt}\n\n"
             f"Plan Goal: {plan.goal}\n"
             f"Success Criteria:\n{criteria_block}\n\n"
+            f"Executed Runnable Checks (authoritative live results):\n{checks_block}\n\n"
             f"Execution Results:\n{json.dumps(step_results, indent=2, default=str)}\n\n"
             f"Actual Workspace Evidence:\n{snapshot}\n\n"
-            "Evaluate every criterion and return the VerificationResult JSON."
+            "Evaluate every criterion based on the executed checks and evidence, and return the VerificationResult JSON."
         )
         messages = [
             {"role": "system", "content": _VERIFIER_SYSTEM},
             {"role": "user", "content": user_content},
         ]
         result, resp = self.router.chat_structured("critic", messages, VerificationResult, temperature=0.0)
-        return result, resp.total_tokens
+        reconciled = self._reconcile_verdict(plan, result, check_results)
+        return reconciled, resp.total_tokens

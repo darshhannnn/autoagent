@@ -480,3 +480,66 @@ def test_planner_emits_runnable_checks_and_e2e_instructions(tmp_path: Path):
     sys_prompt = router.calls[0][1][0]["content"]
     assert "runnable_checks" in sys_prompt
     assert "MANDATORY END-TO-END STEP" in sys_prompt
+
+
+def test_verifier_runs_checks_in_sandbox_and_marks_unchecked_criteria_unverified(tmp_path: Path):
+    cfg = make_config(tmp_path)
+    plan = Plan(
+        goal="Create hello.py and README.md",
+        success_criteria=[
+            "hello.py prints HELLO_EXECUTABLE",
+            "README.md is clear and concise",
+        ],
+        steps=[PlanStep(id=1, description="Create hello.py and README.md")],
+        runnable_checks=[
+            RunnableCheck(
+                criterion="hello.py prints HELLO_EXECUTABLE",
+                command="python hello.py",
+                expected_exit_code=0,
+                expected_output_contains=["HELLO_EXECUTABLE"],
+            )
+        ],
+    )
+    router = ScriptedRouter(
+        cfg,
+        {
+            "planner": [plan],
+            "executor": [
+                ModelResponse(
+                    model="mock-exec",
+                    tool_calls=[
+                        ToolCall(
+                            id="w1",
+                            name="write_file",
+                            arguments={"path": "hello.py", "content": "print('HELLO_EXECUTABLE')\n"},
+                        ),
+                        ToolCall(
+                            id="w2",
+                            name="write_file",
+                            arguments={"path": "README.md", "content": "# Hello\n"},
+                        ),
+                    ],
+                    total_tokens=10,
+                ),
+                ModelResponse(model="mock-exec", content="Created hello.py and README.md.", total_tokens=10),
+            ],
+            "critic": [VerificationResult(passed=True, summary="All checks passed")],
+        },
+    )
+
+    agent = AutonomousAgent(cfg, router=router, registry=build_default_registry(cfg, include_extended=False))
+    res = agent.run("Create hello.py and README.md", task_id="task_exec_verify")
+
+    assert res.status == TaskStatus.DONE
+    assert res.verification is not None
+    assert len(res.verification.check_results) == 1
+    assert res.verification.check_results[0].passed is True
+    statuses = {c.criterion: c.effective_status for c in res.verification.criteria_results}
+    assert statuses["hello.py prints HELLO_EXECUTABLE"] == "passed"
+    assert statuses["README.md is clear and concise"] == "unverified"
+
+    report = res.report_path.read_text(encoding="utf-8")  # type: ignore[union-attr]
+    assert "[PASS] hello.py prints HELLO_EXECUTABLE" in report
+    assert "[UNVERIFIED] README.md is clear and concise" in report
+    assert "### Executable Checks" in report
+    assert "`python hello.py`" in report

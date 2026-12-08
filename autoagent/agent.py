@@ -120,8 +120,15 @@ def write_task_report(
             ]
         )
         for cr in verification.criteria_results:
-            mark = "PASS" if cr.passed else "FAIL"
+            st = cr.effective_status
+            mark = {"passed": "PASS", "failed": "FAIL", "unverified": "UNVERIFIED"}.get(st, "FAIL")
             lines.append(f"- [{mark}] {cr.criterion} — {cr.evidence}")
+        if verification.check_results:
+            lines.extend(["", "### Executable Checks", ""])
+            for chk in verification.check_results:
+                mark = "PASS" if chk.passed else "FAIL"
+                detail = chk.failure_reason if not chk.passed else f"exit={chk.exit_code}"
+                lines.append(f"- [{mark}] `{chk.command}` ({detail})")
         if verification.missing_or_failed:
             lines.append("")
             lines.append("**Missing / Failed:** " + "; ".join(verification.missing_or_failed))
@@ -399,6 +406,8 @@ class AutonomousAgent:
                         step_results=step_results,
                         workspace_root=self.config.workspace_path,
                         files_changed=ctx.files_changed,
+                        registry=self.registry,
+                        ctx=ctx,
                     )
                     budget.record_tokens(tok)
                     audit_logger.log({"event": "verification", "result": verification.model_dump()})
