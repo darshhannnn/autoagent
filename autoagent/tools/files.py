@@ -216,8 +216,8 @@ def inject_framework_sources(content: str, audit_log_path: Path | None) -> tuple
         body = content.rstrip()
 
     lines = ["## Sources", ""]
-    for url, desc in fetched:
-        lines.append(f"- {url} — {desc}")
+    for idx, (url, desc) in enumerate(fetched, start=1):
+        lines.append(f"- [S{idx}] {url} — {desc}")
     sources_block = "\n".join(lines) + "\n"
     return (body + "\n\n" + sources_block) if body else sources_block, len(fetched)
 

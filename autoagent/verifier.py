@@ -503,6 +503,83 @@ def check_report_claim_grounding(
     )
 
 
+_SOURCE_TAG_RE = re.compile(r"\[S(\d+)\]", re.IGNORECASE)
+_STOPWORDS = frozenset(
+    {
+        "the", "and", "for", "with", "that", "this", "from", "are", "was", "were", "have", "has",
+        "can", "will", "not", "but", "into", "more", "than", "also", "when", "they", "their", "using",
+        "used", "use", "about", "which", "such", "only", "most", "some", "other", "your", "these", "those",
+    }
+)
+
+
+def check_report_source_diversity(
+    report_text: str,
+    fetched_pages: list[tuple[str, str]],
+    *,
+    min_distinct_sources: int = 3,
+    rel_report: str = "report.md",
+) -> RunnableCheckResult:
+    """Verify report body claims draw on >= min_distinct_sources distinct fetched sources via [S1]..[SN] tags."""
+    m_src = re.search(r"(?im)^##\s+sources\s*$", report_text)
+    body = report_text[: m_src.start()] if m_src else report_text
+    num_fetched = len(fetched_pages)
+    if num_fetched == 0:
+        return RunnableCheckResult(
+            criterion=f"Report body draws claims from at least {min_distinct_sources} distinct fetched sources",
+            command=f"report-check:source-diversity:{rel_report}",
+            passed=False,
+            exit_code=1,
+            failure_reason="No fetched sources available in audit log.",
+        )
+
+    # Precompute content keywords per fetched source (1-indexed matching [S1]..[SN])
+    source_keywords: dict[int, set[str]] = {}
+    for idx, (_url, page_text) in enumerate(fetched_pages, start=1):
+        words = {w for w in re.findall(r"[a-z0-9_]{3,}", page_text.lower()) if w not in _STOPWORDS}
+        source_keywords[idx] = words
+
+    valid_cited: set[int] = set()
+    invalid_tags: list[str] = []
+    for raw_sent in re.split(r"(?<=[.!?])\s+|\n+", body):
+        sent = raw_sent.strip()
+        if not sent or sent.startswith("#"):
+            continue
+        tags_in_sent = [int(m.group(1)) for m in _SOURCE_TAG_RE.finditer(sent)]
+        if not tags_in_sent:
+            continue
+        sent_words = {w for w in re.findall(r"[a-z0-9_]{3,}", _SOURCE_TAG_RE.sub(" ", sent).lower()) if w not in _STOPWORDS}
+        for n in tags_in_sent:
+            if n < 1 or n > num_fetched:
+                tag_label = f"[S{n}]"
+                if tag_label not in invalid_tags:
+                    invalid_tags.append(tag_label)
+                continue
+            # Require at least 1 shared content keyword between the tagged sentence and source n
+            if sent_words & source_keywords.get(n, set()):
+                valid_cited.add(n)
+
+    required = min(min_distinct_sources, num_fetched) if num_fetched < min_distinct_sources else min_distinct_sources
+    passed = len(valid_cited) >= min_distinct_sources and not invalid_tags
+    reasons: list[str] = []
+    if invalid_tags:
+        reasons.append(f"Invalid source tag(s) out of range [S1]..[S{num_fetched}]: {invalid_tags}")
+    if len(valid_cited) < min_distinct_sources:
+        cited_labels = [f"[S{i}]" for i in sorted(valid_cited)]
+        reasons.append(
+            f"Report body cites only {len(valid_cited)} distinct grounded source(s) ({cited_labels}); "
+            f"draw claims from at least {min_distinct_sources} distinct sources in notes.md using [S1]..[S{num_fetched}] tags."
+        )
+    return RunnableCheckResult(
+        criterion=f"Report body draws claims from at least {min_distinct_sources} distinct fetched sources",
+        command=f"report-check:source-diversity:{rel_report}",
+        passed=passed,
+        exit_code=0 if passed else 1,
+        output_preview=f"grounded_body_sources={[f'S{i}' for i in sorted(valid_cited)]} (required >= {min_distinct_sources})",
+        failure_reason="; ".join(reasons),
+    )
+
+
 def run_report_provenance_and_structure_checks(
     workspace_root: Path,
     task_prompt: str,
@@ -702,6 +779,14 @@ def run_report_provenance_and_structure_checks(
         grounding_res, _flagged = check_report_claim_grounding(text, fetched_pages, task_prompt, router=router)
         grounding_res.command = f"report-check:claim-grounding:{rel_report}"
         results.append(grounding_res)
+
+        # 7. Source-diversity check: when prompt requests >=3 sources, report body must draw on >=3 distinct tagged sources
+        if m_src and int(m_src.group(1)) >= 3:
+            results.append(
+                check_report_source_diversity(
+                    text, fetched_pages, min_distinct_sources=3, rel_report=rel_report
+                )
+            )
 
     return results
 

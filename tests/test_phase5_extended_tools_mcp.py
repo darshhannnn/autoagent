@@ -101,8 +101,8 @@ def test_web_search_and_fetch_url(monkeypatch: pytest.MonkeyPatch, tmp_path: Pat
         notes_file = ctx.workspace_root / "notes.md"
         assert notes_file.exists()
         notes_text = notes_file.read_text(encoding="utf-8")
-        assert "### Source: https://example.com/article" in notes_text
-        assert "- " in notes_text
+        assert "### [S1] Source: https://example.com/article" in notes_text
+        assert "- [S1] " in notes_text
 
         # Binary PDF URLs are rejected cleanly instead of polluting notes.md with raw bytes
         respx.get("https://example.com/doc.pdf").mock(

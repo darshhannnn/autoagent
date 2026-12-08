@@ -1517,17 +1517,17 @@ def test_report_citation_provenance_verbatim_and_structure_checks(tmp_path: Path
             }
         )
 
-    def build_report(extra_body: str = "", source_urls: list[str] | None = None, filler_reps: int = 45) -> str:
+    def build_report(extra_body: str = "", source_urls: list[str] | None = None, filler_reps: int = 35) -> str:
         srcs = source_urls if source_urls is not None else urls
         filler = " ".join(f"local gpu inference tuning detail token{i}" for i in range(filler_reps))
-        src_lines = "\n".join(f"- {u} - Concise summary of source." for u in srcs)
+        src_lines = "\n".join(f"- [S{idx}] {u} - Concise summary of source." for idx, u in enumerate(srcs, start=1))
         return (
             "## Summary\n\n"
-            f"Running language models on eight gigabyte cards requires careful memory budgeting. {filler}\n\n"
+            f"Running language models on eight gigabyte cards requires careful memory budgeting [S1]. {filler}\n\n"
             "## Quantization Tradeoffs\n\n"
-            f"Lower bit widths save memory while slightly affecting accuracy. {extra_body} {filler}\n\n"
+            f"Lower bit widths save GPU memory while slightly affecting accuracy [S2]. {extra_body} {filler}\n\n"
             "## Model Size Guidance for 8GB VRAM\n\n"
-            f"Seven and eight billion parameter models fit comfortably at four bit quantization. {filler}\n\n"
+            f"Seven and eight billion parameter models fit comfortably at four bit quantization for GPU memory [S3]. {filler}\n\n"
             "## Sources\n\n"
             f"{src_lines}\n"
         )
@@ -1856,3 +1856,36 @@ def test_fuzzy_verbatim_check_catches_near_copy_and_allows_genuine_paraphrase():
         "on mid-range GPUs, making 7B and 8B checkpoints practical at four-bit or five-bit precision.\n"
     )
     assert _find_verbatim_overlap(paraphrase_report, fetched, task_prompt="Research running LLMs on 8GB VRAM") is None
+
+
+def test_source_diversity_requires_three_distinct_sources_in_report_body():
+    """Body relying on only 1 source fails source-diversity; drawing from >=3 tagged sources passes."""
+    from autoagent.verifier import check_report_source_diversity
+
+    fetched = [
+        ("https://s1.example.com", "Ollama and llama.cpp manage quantization on 8GB VRAM."),
+        ("https://s2.example.com", "Q4_K_M shrinks 7B weights to roughly 4.5GB."),
+        ("https://s3.example.com", "KV cache grows linearly with context length like 32k."),
+        ("https://s4.example.com", "Mistral 7B and Llama 3.1 8B fit well."),
+        ("https://s5.example.com", "CPU offloading reduces throughput sharply."),
+    ]
+
+    # 1. Leaning on only 1 source -> FAILS
+    one_source = (
+        "## Summary\nOllama manages quantization cleanly [S1].\n"
+        "## Quantization Tradeoffs\nUsing llama.cpp helps manage 8GB VRAM [S1].\n"
+        "## Sources\n- [S1] https://s1.example.com\n"
+    )
+    r_fail = check_report_source_diversity(one_source, fetched, min_distinct_sources=3)
+    assert r_fail.passed is False
+    assert "only 1 distinct" in r_fail.failure_reason
+
+    # 2. Drawing on 3 distinct sources -> PASSES
+    three_sources = (
+        "## Summary\nOllama simplifies local quantization [S1].\n"
+        "## Quantization Tradeoffs\nQ4_K_M reduces 7B weight footprints near 4.5GB [S2].\n"
+        "## Model Size Guidance for 8GB VRAM\nLong 32k contexts expand the KV cache rapidly [S3].\n"
+        "## Sources\n- [S1] https://s1.example.com\n"
+    )
+    r_pass = check_report_source_diversity(three_sources, fetched, min_distinct_sources=3)
+    assert r_pass.passed is True
