@@ -1269,3 +1269,53 @@ def test_planner_and_executor_prompts_instruct_batching_delegate_to_coder():
     e_off = build_executor_system_prompt(has_coder=False)
     assert "delegate_to_coder" not in p_off
     assert "delegate_to_coder" not in e_off
+
+
+def test_check_driven_completion_finishes_immediately_without_further_executor_turns(tmp_path: Path):
+    """Once a mutating step makes all linked runnable checks pass, finish immediately without extra executor turns or steps."""
+    cfg = make_config(tmp_path)
+    plan = Plan(
+        goal="Create app.py that prints DONE_OK",
+        success_criteria=["app.py prints DONE_OK"],
+        steps=[
+            PlanStep(id=1, description="Write app.py"),
+            PlanStep(id=2, description="Run app.py again (should be skipped)"),
+            PlanStep(id=3, description="Double check app.py (should be skipped)"),
+        ],
+        runnable_checks=[
+            RunnableCheck(
+                criterion="app.py prints DONE_OK",
+                command="python app.py",
+                expected_exit_code=0,
+                expected_output_contains=["DONE_OK"],
+            )
+        ],
+    )
+    router = ScriptedRouter(
+        cfg,
+        {
+            "planner": [plan],
+            "executor": [
+                # Turn 1 writes working app.py; auto-checks must pass and finish IMMEDIATELY!
+                ModelResponse(
+                    model="mock-exec",
+                    tool_calls=[
+                        ToolCall(id="w1", name="write_file", arguments={"path": "app.py", "content": "print('DONE_OK')\n"})
+                    ],
+                    total_tokens=10,
+                ),
+                # Would cause a failure if executor were called a 2nd time!
+                ModelResponse(model="mock-exec", content="STEP_FAILED: should never be reached!", total_tokens=5),
+            ],
+            "critic": [],  # Must not be called either!
+        },
+    )
+
+    agent = AutonomousAgent(cfg, router=router, registry=build_default_registry(cfg, include_extended=False))
+    res = agent.run("Create app.py that prints DONE_OK", task_id="task_check_driven")
+
+    assert res.status == TaskStatus.DONE
+    assert res.steps_taken == 1
+    assert sum(1 for role, _ in router.calls if role == "executor") == 1
+    assert sum(1 for role, _ in router.calls if role == "critic") == 0
+    assert res.verification is not None and res.verification.passed is True

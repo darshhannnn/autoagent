@@ -7,9 +7,11 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from autoagent.models import ModelRouter, strip_thinking
+from autoagent.planner import criterion_matches
 from autoagent.safety import BudgetExceededError, BudgetTracker, LoopDetectedError, LoopDetector
-from autoagent.schemas import Plan, PlanStep
+from autoagent.schemas import Plan, PlanStep, RunnableCheck, RunnableCheckResult
 from autoagent.tools import ToolContext, ToolRegistry
+from autoagent.verifier import execute_runnable_checks
 
 logger = logging.getLogger(__name__)
 
@@ -55,6 +57,36 @@ class StepExecutionOutcome:
     loop_detected: bool = False
     budget_exceeded: bool = False
     approval_denied: bool = False
+    checks_completed: bool = False
+    precomputed_checks: list[RunnableCheckResult] | None = None
+
+
+_MUTATING_TOOLS = frozenset({"write_file", "edit_file", "delegate_to_coder"})
+
+
+def _command_matches_any_check(command: str, checks: list[RunnableCheck]) -> bool:
+    """Return True if a shell command corresponds to one of the plan's runnable checks."""
+    cmd_norm = " ".join(command.strip().lower().split())
+    if not cmd_norm:
+        return False
+    for chk in checks:
+        chk_norm = " ".join(chk.command.strip().lower().split())
+        if not chk_norm:
+            continue
+        if cmd_norm == chk_norm or chk_norm in cmd_norm or cmd_norm in chk_norm:
+            return True
+        if "pytest" in cmd_norm and "pytest" in chk_norm:
+            return True
+    return False
+
+
+def _all_criteria_linked(plan: Plan, check_results: list[RunnableCheckResult]) -> bool:
+    if not plan.success_criteria or not check_results:
+        return False
+    return all(
+        any(criterion_matches(crit, cr.criterion, check_command=cr.command) for cr in check_results)
+        for crit in plan.success_criteria
+    )
 
 
 def _extract_target_path(arguments: dict[str, Any]) -> str:
@@ -198,6 +230,7 @@ class Executor:
                 messages.append(assistant_msg)
 
                 fallback_directive: str | None = None
+                should_run_auto_checks = False
 
                 for tc in resp.tool_calls:
                     try:
@@ -337,6 +370,62 @@ class Executor:
                             "content": tool_text,
                         }
                     )
+
+                    if tool_res.success and plan.runnable_checks:
+                        if tc.name in _MUTATING_TOOLS or bool(tool_res.files_changed):
+                            should_run_auto_checks = True
+                        elif tc.name == "run_shell" and _command_matches_any_check(
+                            str(tc.arguments.get("command", "")), plan.runnable_checks
+                        ):
+                            should_run_auto_checks = True
+
+                # Check-driven completion: run all runnable checks automatically after any mutation
+                # or check-matching shell command; if every linked check passes, finish immediately!
+                if should_run_auto_checks and plan.runnable_checks:
+                    auto_results = execute_runnable_checks(
+                        plan.runnable_checks,
+                        self.registry,
+                        ctx,
+                        task_prompt=task_prompt,
+                    )
+                    if ctx.audit_logger is not None:
+                        ctx.audit_logger.log(
+                            {
+                                "event": "auto_checks_executed",
+                                "step_id": step.id,
+                                "passed": sum(1 for c in auto_results if c.passed),
+                                "total": len(auto_results),
+                                "results": [c.model_dump() for c in auto_results],
+                            }
+                        )
+                    if (
+                        auto_results
+                        and all(cr.passed and not cr.unverified for cr in auto_results)
+                        and _all_criteria_linked(plan, auto_results)
+                    ):
+                        if on_event:
+                            on_event(
+                                "checks_finished",
+                                {
+                                    "task_id": ctx.task_id,
+                                    "passed": len(auto_results),
+                                    "total": len(auto_results),
+                                    "failed": [],
+                                },
+                            )
+                        return StepExecutionOutcome(
+                            step_id=step.id,
+                            description=step.description,
+                            success=True,
+                            summary=(
+                                f"All {len(auto_results)}/{len(auto_results)} runnable check(s) passed automatically; "
+                                "completing task immediately."
+                            ),
+                            tool_calls=recorded_calls,
+                            tokens_used=step_tokens,
+                            checks_completed=True,
+                            precomputed_checks=auto_results,
+                        )
 
                 if fallback_directive:
                     messages.append({"role": "user", "content": fallback_directive})

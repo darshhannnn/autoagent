@@ -315,6 +315,7 @@ class AutonomousAgent:
                 replan_needed = False
                 replan_reason = ""
                 hard_abort = False
+                completed_checks_from_step = None
 
                 assert plan is not None
                 while current_step_index < len(plan.steps):
@@ -388,6 +389,12 @@ class AutonomousAgent:
                         persist_checkpoint()
                         break
 
+                    if outcome.checks_completed and outcome.precomputed_checks:
+                        completed_checks_from_step = outcome.precomputed_checks
+                        current_step_index = len(plan.steps)
+                        persist_checkpoint()
+                        break
+
                     if not outcome.success:
                         replan_needed = True
                         replan_reason = f"Step {step.id} ('{step.description}') failed: {outcome.error}"
@@ -403,8 +410,8 @@ class AutonomousAgent:
                 # If all steps succeeded, run executable runnable_checks IMMEDIATELY before calling critic LLM
                 if not replan_needed:
                     budget.check()
-                    precomputed_checks = None
-                    if plan.runnable_checks:
+                    precomputed_checks = completed_checks_from_step
+                    if plan.runnable_checks and precomputed_checks is None:
                         self._emit("running_checks", {"task_id": tid, "count": len(plan.runnable_checks)})
                         precomputed_checks = execute_runnable_checks(
                             plan.runnable_checks,
