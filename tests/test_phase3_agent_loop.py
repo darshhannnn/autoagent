@@ -994,3 +994,54 @@ def test_executor_prompt_shows_expected_check_outputs_and_forbids_self_judging(t
     assert "NEVER decide on your own whether CLI or script output" in sys_msg
     assert "Runnable Checks (Authoritative Expected Output)" in user_msg
     assert "hello: 3" in user_msg
+
+
+def test_agent_no_progress_detector_stops_after_identical_consecutive_check_failures(tmp_path: Path):
+    """If two consecutive attempts leave identical failing checks with identical errors, stop early with 'no progress'."""
+    cfg = make_config(tmp_path)
+    cfg.budgets.max_replans = 3
+    (cfg.workspace_path / "app.py").write_text("print('STILL_BROKEN')\n", encoding="utf-8")
+
+    plan = Plan(
+        goal="Make app.py print EXPECTED_42",
+        success_criteria=["app.py prints EXPECTED_42"],
+        steps=[PlanStep(id=1, description="Run app.py")],
+        runnable_checks=[
+            RunnableCheck(
+                criterion="app.py prints EXPECTED_42",
+                command="python app.py",
+                expected_exit_code=0,
+                expected_output_contains=["EXPECTED_42"],
+            )
+        ],
+    )
+    router = ScriptedRouter(
+        cfg,
+        {
+            "planner": [plan, plan, plan, plan],
+            "executor": [
+                # Attempt 1: runs app.py without fixing -> fails check
+                ModelResponse(
+                    model="mock-exec",
+                    tool_calls=[ToolCall(id="r1", name="run_shell", arguments={"command": "python app.py"})],
+                    total_tokens=5,
+                ),
+                ModelResponse(model="mock-exec", content="Ran app.py.", total_tokens=5),
+                # Attempt 2 (Replan #1): still doesn't fix app.py -> identical check failure -> MUST stop immediately!
+                ModelResponse(
+                    model="mock-exec",
+                    tool_calls=[ToolCall(id="r2", name="run_shell", arguments={"command": "python app.py"})],
+                    total_tokens=5,
+                ),
+                ModelResponse(model="mock-exec", content="Ran app.py again.", total_tokens=5),
+            ],
+        },
+    )
+
+    agent = AutonomousAgent(cfg, router=router, registry=build_default_registry(cfg, include_extended=False))
+    res = agent.run("Make app.py print EXPECTED_42", task_id="task_no_progress")
+
+    assert res.status == TaskStatus.FAILED
+    assert "no progress" in res.error.lower()
+    assert res.replan_count == 1  # Stopped early instead of burning all 3 replans!
+    assert res.report_path and "no progress" in res.report_path.read_text(encoding="utf-8").lower()

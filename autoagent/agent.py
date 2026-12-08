@@ -302,6 +302,7 @@ class AutonomousAgent:
                 self._emit("plan_ready", {"task_id": tid, "plan": plan.model_dump()})
 
             # Outer Plan -> Act -> Observe -> Verify -> Replan loop
+            prev_failed_check_sig: tuple[tuple[str, str], ...] | None = None
             while True:
                 if cancel_check and cancel_check():
                     final_status = TaskStatus.CANCELLED
@@ -449,6 +450,29 @@ class AutonomousAgent:
                             verification = verifier._reconcile_verdict(plan, draft_verif, precomputed_checks)
                             audit_logger.log({"event": "verification", "result": verification.model_dump()})
                             self._emit("verified", {"task_id": tid, "result": verification.model_dump()})
+
+                            # No-progress detector: stop early if two consecutive attempts fail identically
+                            cur_sig = tuple(
+                                sorted((c.command.strip().lower(), c.failure_reason.strip()) for c in non_passing)
+                            )
+                            if prev_failed_check_sig is not None and cur_sig == prev_failed_check_sig:
+                                detail = "; ".join(f"`{cmd}`: {err}" for cmd, err in cur_sig)
+                                final_status = TaskStatus.FAILED
+                                final_error = (
+                                    f"no progress: identical failing checks repeated across 2 consecutive attempts "
+                                    f"({detail})"
+                                )
+                                audit_logger.log(
+                                    {
+                                        "event": "no_progress_detected",
+                                        "failing_checks": [list(pair) for pair in cur_sig],
+                                        "replan_count": budget.replan_count,
+                                    }
+                                )
+                                self._emit("no_progress", {"task_id": tid, "error": final_error})
+                                break
+                            prev_failed_check_sig = cur_sig
+
                             replan_needed = True
                             replan_reason = "Early runnable checks failed (actual vs expected):\n" + "\n".join(diff_lines)
 
