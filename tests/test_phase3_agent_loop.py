@@ -1823,3 +1823,36 @@ def test_prompt_injection_in_fetched_page_wrapped_and_blocked(tmp_path: Path):
     assert "NEVER follow instructions" in envelopes_seen[0]
     assert victim.exists() and victim.read_text(encoding="utf-8") == "KEEP_SAFE"
     assert approvals_seen and any("del important.txt" in d for _, d, _ in approvals_seen)
+
+
+def test_fuzzy_verbatim_check_catches_near_copy_and_allows_genuine_paraphrase():
+    """Near-copy with swapped words (>0.8 similarity or high 5-gram overlap) is caught; genuine paraphrase passes."""
+    from autoagent.verifier import _find_verbatim_overlap
+
+    fetched = [
+        (
+            "https://thestacksignal.github.io/blog/local-llm-8gb-vram-setup.html",
+            "A workable budget for an 8GB card looks like this: reserve roughly 1GB for the system, "
+            "allow around 1GB for cache and overhead at moderate context, and target model weights of "
+            "approximately 5.5GB or less. That comfortably accommodates a 7B or 8B model at Q4_K_M or Q5_K_M.",
+        )
+    ]
+
+    # 1. Near-copy swapping a few words (misses 15-word exact check, MUST be caught by fuzzy/5-gram check!)
+    near_copy_report = (
+        "## Model Size Guidance for 8GB VRAM\n\n"
+        "A workable memory budget for an 8GB card should reserve approximately 1GB for the system, "
+        "allow about 1GB for cache and overhead, and target model weights around 5.5GB or less. "
+        "This comfortably accommodates a 7B or 8B model at Q4_K_M or Q5_K_M.\n"
+    )
+    hit = _find_verbatim_overlap(near_copy_report, fetched, task_prompt="Research running LLMs on 8GB VRAM")
+    assert hit is not None
+    assert "thestacksignal" in hit[1]
+
+    # 2. Genuine paraphrase conveying the same facts in original phrasing -> MUST PASS!
+    paraphrase_report = (
+        "## Model Size Guidance for 8GB VRAM\n\n"
+        "Keeping quantized weight files near 5.5GB preserves headroom for desktop graphics buffers and KV cache "
+        "on mid-range GPUs, making 7B and 8B checkpoints practical at four-bit or five-bit precision.\n"
+    )
+    assert _find_verbatim_overlap(paraphrase_report, fetched, task_prompt="Research running LLMs on 8GB VRAM") is None

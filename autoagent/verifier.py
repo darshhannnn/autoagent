@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import difflib
 import json
 import re
 import shutil
@@ -170,35 +171,91 @@ def _find_verbatim_overlap(
     fetched_pages: list[tuple[str, str]],
     *,
     min_words: int = 15,
+    similarity_threshold: float = 0.80,
+    ngram_size: int = 5,
+    task_prompt: str = "",
 ) -> tuple[str, str] | None:
-    """Return (copied_phrase, source_url) if report body shares >= min_words consecutive words with any fetched page."""
+    """Detect exact (15+ word) or fuzzy near-copy (sentence similarity >0.8 or 5-gram overlap) against fetched pages."""
     if not fetched_pages:
         return None
     # Restrict verbatim check to report body (before framework-generated ## Sources)
     m_src = re.search(r"(?im)^##\s+sources\s*$", report_text)
     body = report_text[: m_src.start()] if m_src else report_text
-    # Strip URLs and markdown heading lines from report prose before comparing
+    # Strip URLs, source tags [S1], and markdown heading lines from report prose before comparing
     prose_lines = [
-        _URL_RE.sub(" ", line)
+        re.sub(r"\[S\d+\]", " ", _URL_RE.sub(" ", line))
         for line in body.splitlines()
         if not line.lstrip().startswith("#")
     ]
-    report_words = re.findall(r"[a-z0-9]+", "\n".join(prose_lines).lower())
-    if len(report_words) < min_words:
+    prose_text = "\n".join(prose_lines)
+    report_words = re.findall(r"[a-z0-9]+", prose_text.lower())
+
+    # 1. Exact 15+ word contiguous overlap
+    if len(report_words) >= min_words:
+        for src_url, page_text in fetched_pages:
+            page_words = re.findall(r"[a-z0-9]+", _URL_RE.sub(" ", page_text).lower())
+            if len(page_words) < min_words:
+                continue
+            page_ngrams: set[tuple[str, ...]] = {
+                tuple(page_words[i : i + min_words]) for i in range(len(page_words) - min_words + 1)
+            }
+            for i in range(len(report_words) - min_words + 1):
+                gram = tuple(report_words[i : i + min_words])
+                if gram in page_ngrams:
+                    return (" ".join(gram), src_url)
+
+    # 2. Fuzzy sentence-level near-copy detection (SequenceMatcher > 0.80 OR 5-gram overlap)
+    prompt_words = re.findall(r"[a-z0-9]+", (task_prompt or "").lower())
+    prompt_5grams: set[tuple[str, ...]] = (
+        {tuple(prompt_words[i : i + ngram_size]) for i in range(len(prompt_words) - ngram_size + 1)}
+        if len(prompt_words) >= ngram_size
+        else set()
+    )
+
+    report_sents: list[tuple[str, str, set[tuple[str, ...]]]] = []
+    for raw_sent in re.split(r"(?<=[.!?])\s+|\n+", prose_text):
+        sent = raw_sent.strip().lstrip("-*•0123456789. ")
+        words = re.findall(r"[a-z0-9]+", sent.lower())
+        if len(words) < 8:
+            continue
+        grams = {tuple(words[i : i + ngram_size]) for i in range(len(words) - ngram_size + 1)} - prompt_5grams
+        report_sents.append((sent, " ".join(words), grams))
+
+    if not report_sents:
         return None
 
-    # Build n-gram index per fetched page
     for src_url, page_text in fetched_pages:
-        page_words = re.findall(r"[a-z0-9]+", _URL_RE.sub(" ", page_text).lower())
-        if len(page_words) < min_words:
-            continue
-        page_ngrams: set[tuple[str, ...]] = {
-            tuple(page_words[i : i + min_words]) for i in range(len(page_words) - min_words + 1)
-        }
-        for i in range(len(report_words) - min_words + 1):
-            gram = tuple(report_words[i : i + min_words])
-            if gram in page_ngrams:
-                return (" ".join(gram), src_url)
+        page_clean = _URL_RE.sub(" ", page_text)
+        page_sents: list[tuple[str, set[tuple[str, ...]]]] = []
+        for raw_ps in re.split(r"(?<=[.!?])\s+|\n+", page_clean):
+            p_words = re.findall(r"[a-z0-9]+", raw_ps.lower())
+            if len(p_words) < 6:
+                continue
+            p_grams = {tuple(p_words[i : i + ngram_size]) for i in range(len(p_words) - ngram_size + 1)}
+            page_sents.append((" ".join(p_words), p_grams))
+
+        for rep_orig, rep_norm, rep_grams in report_sents:
+            rep_len = len(rep_norm)
+            for page_norm, page_grams in page_sents:
+                # 2a. Sentence-level SequenceMatcher similarity > 0.80
+                max_l = max(rep_len, len(page_norm))
+                min_l = min(rep_len, len(page_norm))
+                if max_l > 0 and (min_l / max_l) >= 0.65:
+                    ratio = difflib.SequenceMatcher(None, rep_norm, page_norm).ratio()
+                    if ratio > similarity_threshold:
+                        return (
+                            f"near-verbatim sentence (similarity={ratio:.2f} > {similarity_threshold}): {rep_orig[:140]!r}",
+                            src_url,
+                        )
+                # 2b. 5-gram overlap against fetched sentence (excluding prompt boilerplate)
+                if rep_grams and page_grams:
+                    shared = rep_grams & page_grams
+                    if len(shared) >= 3 or (len(rep_grams) >= 4 and (len(shared) / len(rep_grams)) >= 0.40):
+                        sample_gram = " ".join(next(iter(shared)))
+                        return (
+                            f"high {ngram_size}-gram overlap ({len(shared)}/{len(rep_grams)} 5-grams, e.g. {sample_gram!r}): {rep_orig[:120]!r}",
+                            src_url,
+                        )
     return None
 
 
@@ -622,19 +679,21 @@ def run_report_provenance_and_structure_checks(
             )
         )
 
-        # 5. Verbatim-copy check: no 15+ word exact overlap with fetched pages
-        overlap = _find_verbatim_overlap(text, fetched_pages, min_words=verbatim_window_words)
+        # 5. Verbatim & fuzzy near-copy check (exact 15+ words, similarity > 0.80, or 5-gram overlap)
+        overlap = _find_verbatim_overlap(
+            text, fetched_pages, min_words=verbatim_window_words, task_prompt=task_prompt
+        )
         results.append(
             RunnableCheckResult(
-                criterion=f"No sentence-length verbatim copies ({verbatim_window_words}+ words) from fetched pages",
+                criterion=f"No verbatim or near-verbatim copies from fetched pages",
                 command=f"report-check:no-verbatim-copy:{rel_report}",
                 passed=overlap is None,
                 exit_code=0 if overlap is None else 1,
-                output_preview=f"checked against {len(fetched_pages)} fetched page(s) (window={verbatim_window_words} words)",
+                output_preview=f"checked against {len(fetched_pages)} fetched page(s) (exact={verbatim_window_words}w, sim>0.80, 5-gram)",
                 failure_reason=(
                     ""
                     if overlap is None
-                    else f"Verbatim {verbatim_window_words}+ word copy from {overlap[1]}: {overlap[0]!r}"
+                    else f"Near-verbatim copy from {overlap[1]} — paraphrase in completely fresh words: {overlap[0]}"
                 ),
             )
         )
