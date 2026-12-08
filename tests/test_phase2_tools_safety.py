@@ -144,6 +144,21 @@ def test_file_tools_and_path_traversal_blocked(env):
     assert not r.success
     assert not (ws.parent.parent / "escape.txt").exists()
 
+    # Redundant leading workspace/ or workspace\ prefix is normalized to workspace root (no workspace/workspace/)
+    r_norm = reg.execute("write_file", {"path": "workspace/pkg/mod.py", "content": "x = 1\n"}, ctx)
+    assert r_norm.success
+    assert (ws / "pkg" / "mod.py").exists()
+    assert not (ws / "workspace" / "pkg" / "mod.py").exists()
+
+    r_norm_win = reg.execute("read_file", {"path": "workspace\\pkg\\mod.py"}, ctx)
+    assert r_norm_win.success
+    assert "x = 1" in r_norm_win.output
+
+    # Traversal hidden behind leading workspace/ prefix is STILL blocked!
+    r_Sneaky = reg.execute("read_file", {"path": "workspace/../secret.txt"}, ctx)
+    assert not r_Sneaky.success
+    assert "SecurityError" in r_Sneaky.error or "Path traversal blocked" in r_Sneaky.error
+
     # Audit log captured events
     events = audit.read_events()
     assert any(e.get("event") == "tool_call" and e.get("tool") == "write_file" for e in events)

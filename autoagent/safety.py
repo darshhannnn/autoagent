@@ -278,10 +278,26 @@ class SafetyPolicy:
         self.denylist_res = [re.compile(p) for p in denylist]
 
     def resolve_workspace_path(self, path_str: str) -> Path:
-        """Resolve a path inside the sandboxed workspace; raise SecurityError on traversal."""
+        """Resolve a path inside the sandboxed workspace; strip redundant leading 'workspace/' and block traversal."""
         if not path_str or not path_str.strip():
             return self.workspace_root
-        raw = Path(path_str)
+        cleaned = path_str.strip()
+        raw = Path(cleaned)
+
+        # Strip a redundant leading "./workspace/" or "workspace/" prefix on relative paths
+        if not raw.is_absolute():
+            norm_slashes = cleaned.replace("\\", "/")
+            if norm_slashes.startswith("./"):
+                norm_slashes = norm_slashes[2:]
+            ws_name = self.workspace_root.name.lower()
+            lower_norm = norm_slashes.lower()
+            if lower_norm in ("workspace", ws_name):
+                raw = Path(".")
+            elif lower_norm.startswith("workspace/"):
+                raw = Path(norm_slashes[len("workspace/") :])
+            elif lower_norm.startswith(ws_name + "/"):
+                raw = Path(norm_slashes[len(ws_name) + 1 :])
+
         candidate = (raw if raw.is_absolute() else (self.workspace_root / raw)).resolve()
 
         ws_norm = os.path.normcase(str(self.workspace_root))
