@@ -471,7 +471,7 @@ def test_planner_emits_runnable_checks_and_e2e_instructions(tmp_path: Path):
     )
     router = ScriptedRouter(cfg, {"planner": [expected_plan]})
     planner = Planner(router, tool_names=["write_file", "run_shell", "read_file"])
-    plan, _ = planner.create_plan("Build wordstats CLI in workspace/wordstats")
+    plan, _ = planner.create_plan("Build wordstats CLI in workspace/wordstats printing hello: 3")
 
     assert len(plan.runnable_checks) == 2
     assert plan.runnable_checks[1].command == "python -m wordstats sample.txt"
@@ -523,7 +523,7 @@ def test_verifier_runs_checks_in_sandbox_and_marks_unchecked_criteria_unverified
     )
 
     agent = AutonomousAgent(cfg, router=router, registry=build_default_registry(cfg, include_extended=False))
-    res = agent.run("Create hello.py with clean style", task_id="task_exec_verify")
+    res = agent.run("Create hello.py that prints HELLO_EXECUTABLE with clean style", task_id="task_exec_verify")
 
     assert res.status == TaskStatus.DONE
     assert res.verification is not None
@@ -613,7 +613,10 @@ def test_verifier_rejects_broken_cli_even_when_unit_tests_pass(tmp_path: Path):
     )
 
     agent = AutonomousAgent(cfg, router=router, registry=build_default_registry(cfg, include_extended=False))
-    res = agent.run("Build wordstats CLI", task_id="task_broken_cli_reg")
+    res = agent.run(
+        "Build wordstats CLI with tests in wordstats/test_word_freq.py; running python -m wordstats sample.txt must print hello: 3, world: 2",
+        task_id="task_broken_cli_reg",
+    )
 
     assert res.status == TaskStatus.FAILED
     assert res.verification is not None
@@ -705,13 +708,14 @@ def test_planner_rejects_unix_checks_and_empty_expected_output_then_retries(tmp_
             ),
         ],
     )
-    assert validate_runnable_checks(fixed_plan, "Create a CLI in workspace/wordstats") == []
+    cli_prompt = "Create a CLI in workspace/wordstats that prints hello: 3"
+    assert validate_runnable_checks(fixed_plan, cli_prompt) == []
 
     audit_events: list[dict] = []
     router = ScriptedRouter(cfg, {"planner": [bad_plan, fixed_plan]})
     router.audit_callback = audit_events.append
     planner = Planner(router, tool_names=["write_file", "run_shell"])
-    result_plan, _ = planner.create_plan("Create a CLI in workspace/wordstats")
+    result_plan, _ = planner.create_plan(cli_prompt)
 
     assert len(router.calls) == 2
     assert "Windows" in router.calls[0][1][0]["content"]
@@ -720,7 +724,10 @@ def test_planner_rejects_unix_checks_and_empty_expected_output_then_retries(tmp_
     assert any(e.get("event") == "planner_checks_rejected" for e in audit_events)
 
     # Verify README and minimum test count ("at least 5 cases") rules
-    full_prompt = "Create a CLI in workspace/wordstats with pytest tests with at least 5 cases and write a README.md."
+    full_prompt = (
+        "Create a CLI in workspace/wordstats with pytest tests with at least 5 cases, "
+        "printing hello: 3 and write a README.md."
+    )
     missing_readme_and_count = Plan(
         goal="Build wordstats",
         success_criteria=["works"],
@@ -734,6 +741,21 @@ def test_planner_rejects_unix_checks_and_empty_expected_output_then_retries(tmp_
     assert any("README" in i for i in issues2)
     assert any("5 passed" in i for i in issues2)
 
+    # Invented expected_output_contains ("hello: 2" when prompt says "hello: 3") and unfixed test filename rejected!
+    invented_plan = Plan(
+        goal="Build wordstats",
+        success_criteria=["pytest", "cli", "readme"],
+        steps=[PlanStep(id=1, description="Build package")],
+        runnable_checks=[
+            RunnableCheck(criterion="pytest", command="pytest random_unfixed_test.py", expected_output_contains=["5 passed"]),
+            RunnableCheck(criterion="cli", command="python -m wordstats sample.txt", expected_output_contains=["hello: 2"]),
+            RunnableCheck(criterion="readme", command="type README.md", expected_output_contains=["wordstats"]),
+        ],
+    )
+    issues3 = validate_runnable_checks(invented_plan, full_prompt)
+    assert any("unfixed test file" in i for i in issues3)
+    assert any("invented" in i for i in issues3)
+
     complete_plan = Plan(
         goal="Build wordstats",
         success_criteria=["pytest", "cli", "readme"],
@@ -745,3 +767,49 @@ def test_planner_rejects_unix_checks_and_empty_expected_output_then_retries(tmp_
         ],
     )
     assert validate_runnable_checks(complete_plan, full_prompt) == []
+
+
+def test_verifier_marks_invented_expected_output_unverified_and_blocks_done(tmp_path: Path):
+    cfg = make_config(tmp_path)
+    cfg.budgets.max_replans = 0
+    (cfg.workspace_path / "demo.py").write_text("print('actual output')\n", encoding="utf-8")
+
+    # Prompt does NOT specify "invented_guess: 99"
+    plan = Plan(
+        goal="Run demo.py",
+        success_criteria=["demo.py works"],
+        steps=[PlanStep(id=1, description="Run demo.py")],
+        runnable_checks=[
+            RunnableCheck(
+                criterion="demo.py works",
+                command="python demo.py",
+                expected_exit_code=0,
+                expected_output_contains=["invented_guess: 99"],
+            )
+        ],
+    )
+    router = ScriptedRouter(
+        cfg,
+        {
+            "planner": [plan, plan],  # Planner retry returns same ungrounded check
+            "executor": [
+                ModelResponse(
+                    model="mock-exec",
+                    tool_calls=[ToolCall(id="r1", name="run_shell", arguments={"command": "python demo.py"})],
+                    total_tokens=5,
+                ),
+                ModelResponse(model="mock-exec", content="Ran demo.py.", total_tokens=5),
+            ],
+            "critic": [VerificationResult(passed=True, summary="All good")],
+        },
+    )
+    agent = AutonomousAgent(cfg, router=router, registry=build_default_registry(cfg, include_extended=False))
+    res = agent.run("Run demo.py", task_id="task_invented_check")
+
+    assert res.status == TaskStatus.FAILED
+    assert res.verification is not None
+    assert res.verification.passed is False
+    assert res.verification.check_results[0].unverified is True
+    assert "invented_guess: 99" in res.verification.check_results[0].ungrounded_values
+    report = res.report_path.read_text(encoding="utf-8")  # type: ignore[union-attr]
+    assert "[UNVERIFIED] `python demo.py`" in report

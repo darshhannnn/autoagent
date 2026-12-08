@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any
 
 from autoagent.models import ModelRouter
+from autoagent.planner import is_expected_value_grounded
 from autoagent.schemas import (
     CriterionCheck,
     Plan,
@@ -78,6 +79,8 @@ def execute_runnable_checks(
     checks: list[RunnableCheck],
     registry: ToolRegistry | None,
     ctx: ToolContext | None,
+    *,
+    task_prompt: str = "",
 ) -> list[RunnableCheckResult]:
     """Execute planned runnable checks through the sandboxed run_shell tool."""
     if not checks or registry is None or ctx is None:
@@ -85,6 +88,11 @@ def execute_runnable_checks(
 
     results: list[RunnableCheckResult] = []
     for chk in checks:
+        ungrounded = (
+            [s for s in chk.expected_output_contains if s.strip() and not is_expected_value_grounded(s, task_prompt)]
+            if task_prompt
+            else []
+        )
         tool_res = registry.execute("run_shell", {"command": chk.command}, ctx)
         raw_exit = tool_res.metadata.get("exit_code")
         exit_code = int(raw_exit) if raw_exit is not None else (0 if tool_res.success else 1)
@@ -97,9 +105,10 @@ def execute_runnable_checks(
         elif exit_code != chk.expected_exit_code:
             failures.append(f"Expected exit code {chk.expected_exit_code}, got {exit_code}")
 
+        # Only enforce grounded expected_output_contains; invented guesses mark the check unverified
+        grounded_expected = [s for s in chk.expected_output_contains if s.strip() and s not in ungrounded]
         lower_out = output.lower()
-        for expected_sub in chk.expected_output_contains:
-            # Support minimum pytest pass counts: "5 passed" succeeds when >= 5 tests pass (e.g. "6 passed")
+        for expected_sub in grounded_expected:
             m_req = re.fullmatch(r"\s*(\d+)\s+passed\s*", expected_sub.lower())
             if m_req and "pytest" in chk.command.lower():
                 req_n = int(m_req.group(1))
@@ -110,7 +119,12 @@ def execute_runnable_checks(
             elif expected_sub.lower() not in lower_out:
                 failures.append(f"Expected output substring {expected_sub!r} not found in output")
 
-        passed = len(failures) == 0
+        is_unverified = bool(ungrounded) and len(failures) == 0
+        passed = len(failures) == 0 and not is_unverified
+        failure_reason = "; ".join(failures)
+        if is_unverified:
+            failure_reason = f"Invented expected_output_contains not in user prompt: {ungrounded!r}"
+
         results.append(
             RunnableCheckResult(
                 criterion=chk.criterion,
@@ -118,7 +132,9 @@ def execute_runnable_checks(
                 passed=passed,
                 exit_code=exit_code,
                 output_preview=combined[:800],
-                failure_reason="; ".join(failures),
+                failure_reason=failure_reason,
+                unverified=is_unverified,
+                ungrounded_values=ungrounded,
             )
         )
     return results
@@ -148,19 +164,29 @@ class Verifier:
             prior = existing_by_crit.get(crit.strip().lower())
 
             if matching_checks:
-                all_ok = all(mc.passed for mc in matching_checks)
-                cmds = ", ".join(f"`{mc.command}` (exit={mc.exit_code})" for mc in matching_checks)
-                if all_ok:
-                    evidence = f"Verified by runnable check(s): {cmds}"
-                    reconciled.append(
-                        CriterionCheck(criterion=crit, passed=True, status="passed", evidence=evidence)
-                    )
-                else:
+                if any(not mc.passed and not mc.unverified for mc in matching_checks):
                     reasons = "; ".join(
-                        f"`{mc.command}` failed: {mc.failure_reason}" for mc in matching_checks if not mc.passed
+                        f"`{mc.command}` failed: {mc.failure_reason}"
+                        for mc in matching_checks
+                        if not mc.passed and not mc.unverified
                     )
                     reconciled.append(
                         CriterionCheck(criterion=crit, passed=False, status="failed", evidence=reasons)
+                    )
+                elif any(mc.unverified for mc in matching_checks):
+                    reasons = "; ".join(
+                        f"`{mc.command}` unverified ({mc.failure_reason})"
+                        for mc in matching_checks
+                        if mc.unverified
+                    )
+                    reconciled.append(
+                        CriterionCheck(criterion=crit, passed=False, status="unverified", evidence=reasons)
+                    )
+                else:
+                    cmds = ", ".join(f"`{mc.command}` (exit={mc.exit_code})" for mc in matching_checks)
+                    evidence = f"Verified by runnable check(s): {cmds}"
+                    reconciled.append(
+                        CriterionCheck(criterion=crit, passed=True, status="passed", evidence=evidence)
                     )
             else:
                 # No runnable check covered this criterion -> explicitly flag as 'unverified'
@@ -177,23 +203,28 @@ class Verifier:
 
         critic_result.criteria_results = reconciled
 
-        # HARD GATE: Any failed runnable check prevents marking the task done, even if critic claimed passed=True.
-        failed_checks = [cr for cr in check_results if not cr.passed]
-        if failed_checks:
+        # HARD GATE: Any failed OR unverified-invented runnable check cannot count toward done!
+        failed_checks = [cr for cr in check_results if not cr.passed and not cr.unverified]
+        unverified_checks = [cr for cr in check_results if cr.unverified]
+        if failed_checks or unverified_checks:
             critic_result.passed = False
             fail_summaries = [
                 f"Check `{fc.command}` failed ({fc.failure_reason}). Output: {fc.output_preview[:250]}"
                 for fc in failed_checks
+            ] + [
+                f"Check `{uc.command}` unverified ({uc.failure_reason}). Output: {uc.output_preview[:250]}"
+                for uc in unverified_checks
             ]
             for fs in fail_summaries:
                 if fs not in critic_result.missing_or_failed:
                     critic_result.missing_or_failed.append(fs)
             if not critic_result.summary or "all success criteria" in critic_result.summary.lower():
                 critic_result.summary = (
-                    f"{len(failed_checks)} of {len(check_results)} executable verification check(s) failed."
+                    f"{len(failed_checks)} failed and {len(unverified_checks)} unverified executable check(s) "
+                    f"out of {len(check_results)}."
                 )
             if not critic_result.suggested_fix:
-                critic_result.suggested_fix = "Fix the code/entry point so all runnable checks pass: " + "; ".join(
+                critic_result.suggested_fix = "Fix the code or checks so all grounded runnable checks pass: " + "; ".join(
                     fail_summaries
                 )
 
@@ -209,8 +240,13 @@ class Verifier:
         *,
         registry: ToolRegistry | None = None,
         ctx: ToolContext | None = None,
+        precomputed_checks: list[RunnableCheckResult] | None = None,
     ) -> tuple[VerificationResult, int]:
-        check_results = execute_runnable_checks(plan.runnable_checks, registry, ctx)
+        check_results = (
+            precomputed_checks
+            if precomputed_checks is not None
+            else execute_runnable_checks(plan.runnable_checks, registry, ctx, task_prompt=task_prompt)
+        )
         snapshot = collect_workspace_snapshot(workspace_root, files_changed)
         criteria_block = "\n".join(f"- {c}" for c in plan.success_criteria)
         checks_block = (

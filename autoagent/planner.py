@@ -14,13 +14,15 @@ Output a concise JSON plan (2 to 6 steps) with explicit `success_criteria` and e
 
 Rules:
 - Platform is Windows (cmd/PowerShell). NEVER use Unix-only commands (`test -f`, `[ -f`, `grep`, `awk`, `sed`, `bash`, `sh`, `cat`).
-- Working directory (cwd) is ALREADY `workspace/`. NEVER prefix file paths or commands with `workspace/` (use `wordstats/cli.py`, `pytest wordstats`, `python -m wordstats sample.txt`).
+- Working directory (cwd) is ALREADY `workspace/`. NEVER prefix file paths or commands with `workspace/` (use `wordstats/cli.py`, `pytest`, `python -m wordstats sample.txt`).
 - For Python CLI projects, include `__init__.py` and `__main__.py` inside the package so `python -m <pkg> <args>` works from cwd.
 - MANDATORY END-TO-END STEP: Always include a step that creates a real sample input file (if applicable) and runs the real CLI / script entry point on it, plus runs `pytest` when tests exist.
-- MANDATORY RUNNABLE CHECKS: Populate `runnable_checks` with concrete Windows commands (`pytest ...`, `python -m <pkg> <args>`, `python <script>.py`, `type <path>\\README.md` — NEVER `python -c` or `test -f`). Every check MUST specify non-empty `expected_output_contains` substrings (exit code 0 alone is rejected):
-  - If the prompt mentions a CLI / entry point: include a check running it on real sample input (e.g., `python -m wordstats sample.txt`) with expected output lines (e.g., `["hello: 3", "world: 2"]`).
+- MANDATORY RUNNABLE CHECKS: Populate `runnable_checks` with concrete Windows commands (`pytest`, `python -m <pkg> <args>`, `python <script>.py`, `type <path>\\README.md` — NEVER `python -c` or `test -f`):
+  - `expected_output_contains` MUST ONLY copy exact expected strings from the user's prompt OR use structural tokens (`"passed"`, `"5 passed"`, `"README"`, `"usage"`). NEVER invent expected output strings that are not in the user's prompt!
+  - NEVER hard-code filenames in `runnable_checks` that are not explicitly fixed in the prompt or in `plan.steps`. For tests, prefer `pytest` run from the project/workspace root unless the exact test path is fixed in `plan.steps`.
+  - If the prompt mentions a CLI / entry point: include a check running it on real sample input (e.g., `python -m wordstats sample.txt`) with expected output strings copied verbatim from the prompt (or structural tokens if none were specified).
   - If the prompt mentions pytest / tests with at least N cases: include a `pytest` check with `expected_output_contains` including `"<N> passed"` (e.g., `["5 passed"]`).
-  - If the prompt mentions a README: include a Windows check verifying it exists and is non-empty (e.g., `type wordstats\\README.md` with expected heading/keyword substring).
+  - If the prompt mentions a README: include a Windows check verifying it exists and is non-empty (e.g., `type README.md` or `type <pkg>\\README.md`).
 - Only reference tools from the available tools list.
 """
 
@@ -32,10 +34,36 @@ _WORKSPACE_PREFIX_RE = re.compile(r"(?i)(?:^|\s|['\"])workspace[/\\]")
 _CLI_TASK_RE = re.compile(r"(?i)\b(cli|entry\s*point|command[- ]line)\b")
 _README_TASK_RE = re.compile(r"(?i)\breadme(?:\.md)?\b")
 _MIN_TESTS_TASK_RE = re.compile(r"(?i)(?:pytest|tests?).*?at\s+least\s+(\d+)|at\s+least\s+(\d+)\s+(?:test|case)")
+_PYTEST_FILE_ARG_RE = re.compile(r"(?i)\bpytest\b[^\n]*?\b([a-zA-Z0-9_./\\-]+\.py)\b")
+_STRUCTURAL_EXPECTED_RE = re.compile(
+    r"(?i)^(\d+\s+passed|passed|collected|ok|usage:|#|readme|wordstats|[a-z0-9_./\\-]+\.(py|md|txt|json|yaml))$"
+)
+
+
+def is_expected_value_grounded(expected_sub: str, task_prompt: str) -> bool:
+    """Return True if an expected_output_contains value is structural or explicitly present in task_prompt."""
+    val = expected_sub.strip()
+    if not val:
+        return False
+    if _STRUCTURAL_EXPECTED_RE.match(val):
+        return True
+    if not task_prompt:
+        return True
+    prompt_lower = task_prompt.lower()
+    if val.lower() in prompt_lower:
+        return True
+    # Also accept if all significant words (len>=3) in val appear in task_prompt
+    words = [w for w in re.findall(r"[a-z0-9_]+", val.lower()) if len(w) >= 3]
+    if words and all(w in prompt_lower for w in words):
+        # Guard against invented numbers (e.g. "hello: 2" when prompt says "hello: 3" or no "2")
+        nums = re.findall(r"\b\d+\b", val)
+        if all(re.search(rf"\b{re.escape(n)}\b", prompt_lower) for n in nums):
+            return True
+    return False
 
 
 def validate_runnable_checks(plan: Plan, task_prompt: str = "") -> list[str]:
-    """Validate planned runnable_checks for Windows compatibility and full deliverable coverage."""
+    """Validate planned runnable_checks for Windows compatibility, grounded expectations, and fixed filenames."""
     issues: list[str] = []
     has_deliverable_run_check = False
     has_readme_check = False
@@ -44,6 +72,7 @@ def validate_runnable_checks(plan: Plan, task_prompt: str = "") -> list[str]:
 
     min_tests_match = _MIN_TESTS_TASK_RE.search(task_prompt)
     min_tests_required = int(min_tests_match.group(1) or min_tests_match.group(2)) if min_tests_match else None
+    fixed_text = (task_prompt + "\n" + "\n".join(s.description + " " + s.expected_output for s in plan.steps)).lower()
 
     for idx, chk in enumerate(plan.runnable_checks, start=1):
         cmd = chk.command.strip()
@@ -63,12 +92,29 @@ def validate_runnable_checks(plan: Plan, task_prompt: str = "") -> list[str]:
             issues.append(
                 f"Check #{idx} prefixes a path with `workspace/` (`{cmd}`). cwd is already workspace/; omit `workspace/`."
             )
+        # Disallow hard-coding a pytest .py filename unless explicitly fixed in prompt or plan steps
+        if m_py := _PYTEST_FILE_ARG_RE.search(cmd):
+            test_file = m_py.group(1).replace("\\", "/").lower()
+            basename = test_file.rsplit("/", 1)[-1]
+            if test_file not in fixed_text and basename not in fixed_text:
+                issues.append(
+                    f"Check #{idx} hard-codes unfixed test file `{m_py.group(1)}`. "
+                    "Run `pytest` from the project directory or fix the exact filename in a plan step."
+                )
+
         non_empty_expected = [s.strip() for s in chk.expected_output_contains if s.strip()]
         if not non_empty_expected:
             issues.append(
                 f"Check #{idx} (`{cmd}`) has empty `expected_output_contains`. "
-                "Provide at least one expected output substring to prove real behavior."
+                "Provide expected output substrings copied from the prompt or structural tokens (e.g. '5 passed')."
             )
+        else:
+            invented = [s for s in non_empty_expected if not is_expected_value_grounded(s, task_prompt)]
+            if invented and task_prompt:
+                issues.append(
+                    f"Check #{idx} (`{cmd}`) contains invented expected_output_contains {invented!r} not in the user prompt. "
+                    "Only copy expected values from the user prompt or use structural assertions."
+                )
 
         lower_cmd = cmd.lower()
         if ("python " in lower_cmd or lower_cmd.startswith("python")) and "pytest" not in lower_cmd:
@@ -86,12 +132,12 @@ def validate_runnable_checks(plan: Plan, task_prompt: str = "") -> list[str]:
     if _CLI_TASK_RE.search(task_prompt) and not has_deliverable_run_check:
         issues.append(
             "Task requires a CLI / entry point, but `runnable_checks` has no end-to-end command running the CLI "
-            "(e.g., `python -m <package> sample.txt`) with non-empty `expected_output_contains`."
+            "(e.g., `python -m <package> sample.txt`) with expected_output_contains."
         )
     if _README_TASK_RE.search(task_prompt) and not has_readme_check:
         issues.append(
             "Task requires a README, but `runnable_checks` has no Windows check confirming README exists and is non-empty "
-            "(e.g., `type <pkg>\\README.md` with expected heading/text in `expected_output_contains`)."
+            "(e.g., `type README.md` with expected text in `expected_output_contains`)."
         )
     if min_tests_required is not None:
         if not has_pytest_check:

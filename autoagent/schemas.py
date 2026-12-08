@@ -96,6 +96,8 @@ class RunnableCheckResult(BaseModel):
     exit_code: int | None = None
     output_preview: str = ""
     failure_reason: str = ""
+    unverified: bool = False
+    ungrounded_values: list[str] = Field(default_factory=list)
 
 
 class VerificationResult(BaseModel):
