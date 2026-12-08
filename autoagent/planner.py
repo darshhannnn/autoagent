@@ -71,7 +71,7 @@ _CLI_TASK_RE = re.compile(r"(?i)\b(cli|entry\s*point|command[- ]line)\b")
 _README_TASK_RE = re.compile(r"(?i)\breadme(?:\.md)?\b")
 _MIN_TESTS_TASK_RE = re.compile(r"(?i)(?:pytest|tests?).*?at\s+least\s+(\d+)|at\s+least\s+(\d+)\s+(?:test|case)")
 _PYTEST_FILE_ARG_RE = re.compile(r"(?i)\bpytest\b[^\n]*?\b([a-zA-Z0-9_./\\-]+\.py)\b")
-_README_FILE_CHECK_RE = re.compile(r"(?i)^(?:type|dir)\s+.*(?:readme|report)(?:\.md)?\b")
+_README_FILE_CHECK_RE = re.compile(r"(?i)^(?:type|dir)\s+.*(?:readme|report|notes)(?:\.md)?\b")
 _FILENAME_AS_CONTENT_RE = re.compile(r"(?i)^(?:readme(?:\.md)?|[a-z0-9_.-]+\.(?:md|txt|py|json|yaml))$")
 _STRUCTURAL_EXPECTED_RE = re.compile(
     r"(?i)^(\d+\s+passed|passed|collected|ok|usage:|#|wordstats)$"
@@ -332,11 +332,11 @@ _CODE_STEP_RE = re.compile(r"(?i)\b(create|write|implement|fix|update|build)\b.*
 _NON_CODE_ONLY_RE = re.compile(r"(?i)^\s*(run|execute|verify)\b|\b(readme\.md|sample\.txt)\b")
 
 
-_REPORT_DUP_CHECK_RE = re.compile(r"(?i)^(?:type|dir|findstr)\s+.*report\.md\b")
+_REPORT_DUP_CHECK_RE = re.compile(r"(?i)^(?:type|dir|findstr)\s+.*(?:report|notes)\.md\b")
 
 
 def drop_duplicate_report_checks(plan: Plan, task_prompt: str) -> Plan:
-    """For report.md tasks, drop planner shell checks that duplicate deterministic report-check:* checks."""
+    """For report.md tasks, drop planner shell checks on report.md or notes.md (covered by deterministic report-check:*)."""
     if not re.search(r"(?i)\b[a-zA-Z0-9_/-]*report\.md\b", task_prompt or ""):
         return plan
     plan.runnable_checks = [chk for chk in plan.runnable_checks if not _REPORT_DUP_CHECK_RE.match(chk.command.strip())]

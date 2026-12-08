@@ -1716,7 +1716,7 @@ def test_url_markdown_punctuation_stripping_and_structural_ungrounded_and_duplic
     issues = validate_runnable_checks(bad_plan, "Research 8GB VRAM and write report.md")
     assert any("invented" in i.lower() for i in issues)
 
-    # 3. Duplicate planner shell checks (`type report.md`, `dir report.md`) dropped for report.md tasks
+    # 3. Duplicate planner shell checks (`type report.md`, `dir report.md`, `type notes.md`) dropped for report.md tasks
     dup_plan = Plan(
         goal="Write report.md",
         success_criteria=["report.md exists"],
@@ -1724,6 +1724,7 @@ def test_url_markdown_punctuation_stripping_and_structural_ungrounded_and_duplic
         runnable_checks=[
             RunnableCheck(criterion="report.md exists", command="type report.md", expected_output_contains=["#"]),
             RunnableCheck(criterion="report.md exists", command="dir report.md", expected_output_contains=["report.md"]),
+            RunnableCheck(criterion="notes saved", command="type notes.md", expected_output_contains=["Source 5:"]),
         ],
     )
     cleaned = drop_duplicate_report_checks(dup_plan, "Research 8GB VRAM and write report.md")
