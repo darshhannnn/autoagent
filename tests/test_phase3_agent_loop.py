@@ -1434,3 +1434,40 @@ def test_regression_guard_rebaselines_when_check_set_changes_on_replan(tmp_path:
     assert not regressed2
     assert (ws / "a.py").read_text(encoding="utf-8") == "v2_new_edit\n"
     assert guard.best_score == (1, 0)
+
+
+def test_planner_rejects_tool_names_and_non_shell_commands_in_runnable_checks(tmp_path: Path):
+    """runnable_checks must start with a real shell command; tool names like list_dir trigger retry."""
+    from autoagent.planner import validate_runnable_checks
+
+    cfg = make_config(tmp_path)
+    bad_plan = Plan(
+        goal="Check workspace",
+        success_criteria=["workspace has files", "README exists"],
+        steps=[PlanStep(id=1, description="Write files")],
+        runnable_checks=[
+            RunnableCheck(criterion="workspace has files", command="list_dir", expected_output_contains=["wordstats"]),
+            RunnableCheck(criterion="README exists", command="read_file README.md", expected_output_contains=["#"]),
+        ],
+    )
+    issues = validate_runnable_checks(bad_plan, "Write files and README.md")
+    assert any("list_dir" in i and "not a valid Windows shell command" in i for i in issues)
+    assert any("read_file" in i and "not a valid Windows shell command" in i for i in issues)
+
+    fixed_plan = Plan(
+        goal="Check workspace",
+        success_criteria=["workspace has files", "README exists"],
+        steps=[PlanStep(id=1, description="Write files")],
+        runnable_checks=[
+            RunnableCheck(criterion="workspace has files", command="dir", expected_output_contains=["wordstats"]),
+            RunnableCheck(criterion="README exists", command="type README.md", expected_output_contains=["#"]),
+        ],
+    )
+    assert validate_runnable_checks(fixed_plan, "Write files and README.md") == []
+
+    router = ScriptedRouter(cfg, {"planner": [bad_plan, fixed_plan]})
+    planner = Planner(router, tool_names=["list_dir", "read_file", "write_file", "run_shell"])
+    plan, _ = planner.create_plan("Write files and README.md")
+    assert len(router.calls) == 2
+    assert "list_dir" in router.calls[1][1][-1]["content"]
+    assert plan.runnable_checks[0].command == "dir"

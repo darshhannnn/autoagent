@@ -44,6 +44,25 @@ _PLANNER_SYSTEM = build_planner_system_prompt(has_coder=True)
 _UNIX_ONLY_CMD_RE = re.compile(
     r"(?i)(?:^|[;&|]\s*)(?:test\s+-[a-z]|\[+\s+-[a-z]|bash\b|sh\s+-c|grep\b|awk\b|sed\b|cat\b|touch\b|chmod\b)"
 )
+_ALLOWED_CHECK_FIRST_TOKENS = frozenset(
+    {
+        "python",
+        "python3",
+        "pytest",
+        "dir",
+        "type",
+        "findstr",
+        "echo",
+        "git",
+        "where",
+        "tree",
+        "sort",
+        "rg",
+        "uv",
+        "node",
+        "npm",
+    }
+)
 _PYTHON_INLINE_CHECK_RE = re.compile(r"(?i)\bpython3?(?:\.exe)?\s+(?:[^\s]+\s+)*-c(?:\s|$|['\"])")
 _WORKSPACE_PREFIX_RE = re.compile(r"(?i)(?:^|\s|['\"])workspace[/\\]")
 _CLI_TASK_RE = re.compile(r"(?i)\b(cli|entry\s*point|command[- ]line)\b")
@@ -134,6 +153,17 @@ def validate_runnable_checks(plan: Plan, task_prompt: str = "") -> list[str]:
                 f"Check #{idx} uses a Unix-only command (`{cmd}`), which fails on Windows. "
                 "Use Windows-compatible commands like `python ...`, `pytest ...`, or `type ...`."
             )
+            continue
+        first_tok = cmd.split()[0].strip("\"'").lower()
+        if first_tok.endswith(".exe"):
+            first_tok = first_tok[:-4]
+        if first_tok not in _ALLOWED_CHECK_FIRST_TOKENS:
+            issues.append(
+                f"Check #{idx} (`{cmd}`) starts with '{first_tok}', which is not a valid Windows shell command "
+                "(never put agent tool names like `list_dir`, `read_file`, or `fetch_url` in runnable_checks). "
+                "Use real shell commands such as `python`, `pytest`, `type`, `dir`, or `findstr`."
+            )
+            continue
         if _PYTHON_INLINE_CHECK_RE.search(cmd):
             issues.append(
                 f"Check #{idx} uses blocked inline `python -c` (`{cmd}`). Run a script file or `python -m <pkg>` instead."
