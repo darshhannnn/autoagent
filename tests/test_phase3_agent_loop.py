@@ -813,3 +813,27 @@ def test_verifier_marks_invented_expected_output_unverified_and_blocks_done(tmp_
     assert "invented_guess: 99" in res.verification.check_results[0].ungrounded_values
     report = res.report_path.read_text(encoding="utf-8")  # type: ignore[union-attr]
     assert "[UNVERIFIED] `python demo.py`" in report
+
+
+def test_planner_sets_delegate_to_coder_hint_for_code_writing_steps(tmp_path: Path):
+    cfg = make_config(tmp_path)
+    raw_plan = Plan(
+        goal="Build wordstats",
+        success_criteria=["works"],
+        steps=[
+            PlanStep(id=1, description="Write wordstats/word_freq.py and wordstats/__main__.py", tools_hint=["write_file"]),
+            PlanStep(id=2, description="Create tests/test_wordstats.py with 5 pytest tests", tools_hint=["write_file"]),
+            PlanStep(id=3, description="Create sample.txt with sample text", tools_hint=["write_file"]),
+            PlanStep(id=4, description="Write README.md", tools_hint=["write_file"]),
+            PlanStep(id=5, description="Run pytest and python -m wordstats sample.txt", tools_hint=["run_shell"]),
+        ],
+    )
+    router = ScriptedRouter(cfg, {"planner": [raw_plan]})
+    planner = Planner(router, tool_names=["write_file", "run_shell", "delegate_to_coder"])
+    plan, _ = planner.create_plan("Build wordstats")
+
+    assert plan.steps[0].tools_hint == ["delegate_to_coder"]
+    assert plan.steps[1].tools_hint == ["delegate_to_coder"]
+    assert plan.steps[2].tools_hint == ["write_file"]
+    assert plan.steps[3].tools_hint == ["write_file"]
+    assert plan.steps[4].tools_hint == ["run_shell"]

@@ -16,6 +16,7 @@ Rules:
 - Platform is Windows (cmd/PowerShell). NEVER use Unix-only commands (`test -f`, `[ -f`, `grep`, `awk`, `sed`, `bash`, `sh`, `cat`).
 - Working directory (cwd) is ALREADY `workspace/`. NEVER prefix file paths or commands with `workspace/` (use `wordstats/cli.py`, `pytest`, `python -m wordstats sample.txt`).
 - For Python CLI projects, include `__init__.py` and `__main__.py` inside the package so `python -m <pkg> <args>` works from cwd.
+- For all Python code-writing or code-fixing steps (modules, CLIs, pytest tests, scripts), set `tools_hint` to `["delegate_to_coder"]` so the specialized coder writes and syntax-checks the files directly.
 - MANDATORY END-TO-END STEP: Always include a step that creates a real sample input file (if applicable) and runs the real CLI / script entry point on it, plus runs `pytest` when tests exist.
 - MANDATORY RUNNABLE CHECKS: Populate `runnable_checks` with concrete Windows commands (`pytest`, `python -m <pkg> <args>`, `python <script>.py`, `type <path>\\README.md` — NEVER `python -c` or `test -f`):
   - `expected_output_contains` MUST ONLY copy exact expected strings from the user's prompt OR use structural tokens (`"passed"`, `"5 passed"`, `"README"`, `"usage"`). NEVER invent expected output strings that are not in the user's prompt!
@@ -182,6 +183,21 @@ def compact_step_results(step_results: list[dict[str, Any]]) -> list[dict[str, A
     return compact
 
 
+_CODE_STEP_RE = re.compile(r"(?i)\b(create|write|implement|fix|update|build)\b.*\b(\.py|module|cli|entry\s*point|package|pytest\s+test|test\s+suite|script)\b")
+_NON_CODE_ONLY_RE = re.compile(r"(?i)^\s*(run|execute|verify)\b|\b(readme\.md|sample\.txt)\b")
+
+
+def apply_coder_tool_hints(plan: Plan, available_tools: list[str]) -> Plan:
+    """Ensure code-writing steps hint `delegate_to_coder` when available."""
+    if "delegate_to_coder" not in available_tools:
+        return plan
+    for step in plan.steps:
+        desc = step.description.strip()
+        if _CODE_STEP_RE.search(desc) and not _NON_CODE_ONLY_RE.search(desc):
+            step.tools_hint = ["delegate_to_coder"]
+    return plan
+
+
 class Planner:
     """Generates and revises structured Plans via the 'planner' model role."""
 
@@ -237,6 +253,7 @@ class Planner:
             plan, resp2 = self.router.chat_structured("planner", retry_messages, Plan, temperature=temperature)
             total_tokens += resp2.total_tokens
             self._log_planner_latency(f"{mode}_retry", resp2.model, resp2.latency_ms, resp2.total_tokens, plan)
+        plan = apply_coder_tool_hints(plan, self.tool_names)
         return plan, total_tokens
 
     def create_plan(
