@@ -19,15 +19,34 @@ from autoagent.schemas import (
 from autoagent.tools import ToolContext, ToolRegistry
 
 _VERIFIER_SYSTEM = """You are the Critic/Verifier for autoagent.
-Your job is to rigorously verify whether the executed steps, runnable check outputs, and actual files on disk satisfy ALL of the plan's success_criteria and the original user task.
-
+Evaluate ONLY the listed success criteria using the executed runnable check results and workspace file list.
 Rules:
-- Base your judgment primarily on EXECUTED RUNNABLE CHECK OUTPUTS (actual commands, exit codes, and stdout/stderr).
-- File inspection alone NEVER counts as proof when a runnable check failed or was not executed.
-- Mark `passed: true` ONLY if every executed check passed AND every success criterion is genuinely met.
-- If any check failed or any criterion is not met, set `passed: false`, list what failed in `missing_or_failed`, and provide a concrete `suggested_fix`.
+- Base your judgment primarily on EXECUTED RUNNABLE CHECK OUTPUTS.
+- File listing alone NEVER overrides a failed runnable check.
+- Set `passed: true` ONLY if every check passed and every listed criterion is met.
+- If anything failed or is missing, set `passed: false`, list failures in `missing_or_failed`, and give a concrete `suggested_fix`.
 - Return ONLY JSON matching the VerificationResult schema.
 """
+
+
+def collect_workspace_file_list(workspace_root: Path, files_changed: list[str]) -> str:
+    """Gather a compact workspace file listing (paths + byte sizes only; no file contents)."""
+    skip_dirs = {"__pycache__", ".pytest_cache", ".git", ".venv", "venv"}
+    lines: list[str] = ["Workspace files:"]
+    if workspace_root.exists():
+        all_files = sorted(
+            p for p in workspace_root.rglob("*") if p.is_file() and not any(part in skip_dirs for part in p.parts)
+        )
+        for fp in all_files[:50]:
+            rel = fp.relative_to(workspace_root).as_posix()
+            lines.append(f"- {rel} ({fp.stat().st_size} bytes)")
+        if not all_files:
+            lines.append("- (no files)")
+    else:
+        lines.append("- (workspace does not exist)")
+    if files_changed:
+        lines.append("Files changed: " + ", ".join(files_changed[:20]))
+    return "\n".join(lines)
 
 
 def collect_workspace_snapshot(workspace_root: Path, files_changed: list[str], max_preview_chars: int = 1500) -> str:
@@ -284,26 +303,48 @@ class Verifier:
 
         # Call the LLM critic ONLY for criteria that have no runnable check (or when checks are absent)
         criteria_to_judge = unlinked_criteria if unlinked_criteria else plan.success_criteria
-        snapshot = collect_workspace_snapshot(workspace_root, files_changed)
+        file_list = collect_workspace_file_list(workspace_root, files_changed)
         criteria_block = "\n".join(f"- {c}" for c in criteria_to_judge)
+        compact_checks = [
+            {
+                "criterion": cr.criterion,
+                "command": cr.command,
+                "passed": cr.passed,
+                "exit_code": cr.exit_code,
+                **({"failure_reason": cr.failure_reason} if cr.failure_reason else {}),
+                **({"output": cr.output_preview[:300]} if cr.output_preview else {}),
+            }
+            for cr in check_results
+        ]
         checks_block = (
-            json.dumps([cr.model_dump() for cr in check_results], indent=2)
-            if check_results
+            json.dumps(compact_checks, separators=(",", ":"))
+            if compact_checks
             else "(none executed)"
         )
         user_content = (
-            f"Original Task:\n{task_prompt}\n\n"
-            f"Plan Goal: {plan.goal}\n"
-            f"Success Criteria Requiring Review (no runnable check):\n{criteria_block}\n\n"
-            f"Executed Runnable Checks (authoritative live results):\n{checks_block}\n\n"
-            f"Execution Results:\n{json.dumps(step_results, indent=2, default=str)}\n\n"
-            f"Actual Workspace Evidence:\n{snapshot}\n\n"
-            "Evaluate the criteria above based on the executed checks and evidence, and return the VerificationResult JSON."
+            f"Criteria Requiring Review:\n{criteria_block}\n\n"
+            f"Executed Runnable Checks:\n{checks_block}\n\n"
+            f"{file_list}\n\n"
+            "Return VerificationResult JSON."
         )
         messages = [
             {"role": "system", "content": _VERIFIER_SYSTEM},
             {"role": "user", "content": user_content},
         ]
+        prompt_chars = sum(len(str(m.get("content", ""))) for m in messages)
         result, resp = self.router.chat_structured("critic", messages, VerificationResult, temperature=0.0)
+        self.router._emit_audit(
+            {
+                "event": "critic_call",
+                "model": resp.model,
+                "prompt_chars": prompt_chars,
+                "prompt_tokens": resp.prompt_tokens,
+                "completion_tokens": resp.completion_tokens,
+                "total_tokens": resp.total_tokens,
+                "latency_ms": resp.latency_ms,
+                "load_duration_ms": resp.load_duration_ms,
+                "unlinked_criteria_count": len(unlinked_criteria),
+            }
+        )
         reconciled = self._reconcile_verdict(plan, result, check_results)
         return reconciled, resp.total_tokens

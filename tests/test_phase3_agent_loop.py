@@ -1113,3 +1113,48 @@ def test_verification_links_criteria_and_skips_critic_when_all_linked_checks_pas
     audit_path = cfg.data_path / "tasks" / "task_skip_critic" / "audit.jsonl"
     events = [json.loads(line) for line in audit_path.read_text(encoding="utf-8").splitlines() if line.strip()]
     assert any(e.get("event") == "critic_skipped" for e in events)
+
+
+def test_critic_prompt_is_trimmed_and_logs_size_and_latency(tmp_path: Path):
+    """When critic IS called (unlinked criteria), prompt excludes full file snapshots and step history, and logs size + latency."""
+    from autoagent.verifier import Verifier
+
+    cfg = make_config(tmp_path)
+    secret_file_body = "SUPER_BULKY_SOURCE_BODY_" + ("A" * 2000)
+    (cfg.workspace_path / "big.py").write_text(secret_file_body, encoding="utf-8")
+
+    plan = Plan(
+        goal="Check big.py",
+        success_criteria=["big.py has clean architecture"],
+        steps=[PlanStep(id=1, description="Create big.py")],
+        runnable_checks=[],
+    )
+    audit_events: list[dict[str, Any]] = []
+    router = ScriptedRouter(cfg, {"critic": [VerificationResult(passed=True, summary="Looks good")]})
+    router.audit_callback = audit_events.append
+
+    bulky_step_history = [
+        {"step_id": 1, "description": "Create big.py", "summary": "STEP_HISTORY_SENTINEL_" + ("Z" * 1500)}
+    ]
+    verifier = Verifier(router)
+    res, _ = verifier.verify(
+        task_prompt="Write big.py",
+        plan=plan,
+        step_results=bulky_step_history,
+        workspace_root=cfg.workspace_path,
+        files_changed=["big.py"],
+    )
+    assert res.passed is True
+    critic_calls = [msgs for role, msgs in router.calls if role == "critic"]
+    assert len(critic_calls) == 1
+    user_prompt = critic_calls[0][1]["content"]
+
+    assert "big.py has clean architecture" in user_prompt
+    assert "big.py (" in user_prompt
+    assert "SUPER_BULKY_SOURCE_BODY_" not in user_prompt
+    assert "STEP_HISTORY_SENTINEL_" not in user_prompt
+
+    critic_audit = [e for e in audit_events if e.get("event") == "critic_call"]
+    assert len(critic_audit) == 1
+    assert critic_audit[0]["prompt_chars"] > 0
+    assert "latency_ms" in critic_audit[0]
