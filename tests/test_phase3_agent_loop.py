@@ -543,3 +543,92 @@ def test_verifier_runs_checks_in_sandbox_and_marks_unchecked_criteria_unverified
     assert "[UNVERIFIED] README.md is clear and concise" in report
     assert "### Executable Checks" in report
     assert "`python hello.py`" in report
+
+
+def test_verifier_rejects_broken_cli_even_when_unit_tests_pass(tmp_path: Path):
+    """Regression test: unit tests pass 100% but CLI counts filename instead of file contents -> Verifier MUST reject."""
+    cfg = make_config(tmp_path)
+    cfg.budgets.max_replans = 0  # Fail immediately when verifier rejects
+
+    pkg = cfg.workspace_path / "wordstats"
+    pkg.mkdir()
+    (pkg / "__init__.py").write_text("", encoding="utf-8")
+    (pkg / "word_freq.py").write_text(
+        "import re\nfrom collections import Counter\n\n"
+        "def count_word_frequencies(text: str) -> dict[str, int]:\n"
+        "    return dict(Counter(re.findall(r'\\b\\w+\\b', text.lower())))\n",
+        encoding="utf-8",
+    )
+    # Deliberate CLI bug: passes filename string instead of reading file contents!
+    (pkg / "__main__.py").write_text(
+        "import sys\nfrom wordstats.word_freq import count_word_frequencies\n\n"
+        "freqs = count_word_frequencies(sys.argv[1])\n"
+        "for w, c in freqs.items():\n"
+        "    print(f'{w}: {c}')\n",
+        encoding="utf-8",
+    )
+    (pkg / "test_word_freq.py").write_text(
+        "from wordstats.word_freq import count_word_frequencies\n\n"
+        "def test_counts():\n"
+        "    assert count_word_frequencies('hello world hello') == {'hello': 2, 'world': 1}\n",
+        encoding="utf-8",
+    )
+    (cfg.workspace_path / "sample.txt").write_text("hello world hello hello world\n", encoding="utf-8")
+
+    plan = Plan(
+        goal="Build wordstats CLI",
+        success_criteria=[
+            "pytest passes",
+            "python -m wordstats sample.txt prints hello: 3",
+        ],
+        steps=[PlanStep(id=1, description="Run pytest")],
+        runnable_checks=[
+            RunnableCheck(
+                criterion="pytest passes",
+                command="pytest wordstats/test_word_freq.py",
+                expected_exit_code=0,
+                expected_output_contains=["1 passed"],
+            ),
+            RunnableCheck(
+                criterion="python -m wordstats sample.txt prints hello: 3",
+                command="python -m wordstats sample.txt",
+                expected_exit_code=0,
+                expected_output_contains=["hello: 3", "world: 2"],
+            ),
+        ],
+    )
+
+    router = ScriptedRouter(
+        cfg,
+        {
+            "planner": [plan],
+            "executor": [
+                ModelResponse(
+                    model="mock-exec",
+                    tool_calls=[
+                        ToolCall(id="p1", name="run_shell", arguments={"command": "pytest wordstats/test_word_freq.py"})
+                    ],
+                    total_tokens=10,
+                ),
+                ModelResponse(model="mock-exec", content="Pytest passed.", total_tokens=10),
+            ],
+            # Even if the critic LLM naively says passed=True, the Verifier's hard gate MUST reject!
+            "critic": [VerificationResult(passed=True, summary="All success criteria met.")],
+        },
+    )
+
+    agent = AutonomousAgent(cfg, router=router, registry=build_default_registry(cfg, include_extended=False))
+    res = agent.run("Build wordstats CLI", task_id="task_broken_cli_reg")
+
+    assert res.status == TaskStatus.FAILED
+    assert res.verification is not None
+    assert res.verification.passed is False
+    by_cmd = {c.command: c for c in res.verification.check_results}
+    assert by_cmd["pytest wordstats/test_word_freq.py"].passed is True
+    assert by_cmd["python -m wordstats sample.txt"].passed is False
+    assert "hello: 3" in by_cmd["python -m wordstats sample.txt"].failure_reason
+    assert "sample: 1" in by_cmd["python -m wordstats sample.txt"].output_preview
+
+    report = res.report_path.read_text(encoding="utf-8")  # type: ignore[union-attr]
+    assert "[PASS] pytest passes" in report
+    assert "[FAIL] python -m wordstats sample.txt prints hello: 3" in report
