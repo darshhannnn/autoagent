@@ -19,6 +19,7 @@ Rules:
 - For all Python code-writing or code-fixing steps (modules, CLIs, pytest tests, scripts), set `tools_hint` to `["delegate_to_coder"]` so the specialized coder writes and syntax-checks the files directly.
 - MANDATORY END-TO-END STEP: Always include a step that creates a real sample input file (if applicable) and runs the real CLI / script entry point on it, plus runs `pytest` when tests exist.
 - MANDATORY RUNNABLE CHECKS: Populate `runnable_checks` with concrete Windows commands (`pytest`, `python -m <pkg> <args>`, `python <script>.py`, `type <path>\\README.md` — NEVER `python -c` or `test -f`):
+  - EVERY item in `success_criteria` MUST be linked to at least one entry in `runnable_checks` by copying that criterion's exact text into `runnable_checks[i].criterion`. Do not add redundant prose criteria that have no runnable check.
   - `expected_output_contains` MUST ONLY copy exact expected strings from the user's prompt OR use structural tokens (`"passed"`, `"5 passed"`, `"README"`, `"usage"`). NEVER invent expected output strings that are not in the user's prompt!
   - NEVER hard-code filenames in `runnable_checks` that are not explicitly fixed in the prompt or in `plan.steps`. For tests, prefer `pytest` run from the project/workspace root unless the exact test path is fixed in `plan.steps`.
   - If the prompt mentions a CLI / entry point: include a check running it on real sample input (e.g., `python -m wordstats sample.txt`) with expected output strings copied verbatim from the prompt (or structural tokens if none were specified).
@@ -41,6 +42,34 @@ _FILENAME_AS_CONTENT_RE = re.compile(r"(?i)^(?:readme(?:\.md)?|[a-z0-9_.-]+\.(?:
 _STRUCTURAL_EXPECTED_RE = re.compile(
     r"(?i)^(\d+\s+passed|passed|collected|ok|usage:|#|wordstats)$"
 )
+_CRITERION_WORD_RE = re.compile(r"[a-z0-9_]{3,}")
+
+
+def criterion_matches(criterion: str, check_criterion: str, *, check_command: str = "") -> bool:
+    """Return True if a success criterion links to a runnable check's criterion (or command)."""
+    c1 = criterion.strip().lower()
+    c2 = check_criterion.strip().lower()
+    if not c1:
+        return False
+    if c2:
+        if c1 == c2 or c1 in c2 or c2 in c1:
+            return True
+        t1 = set(_CRITERION_WORD_RE.findall(c1))
+        t2 = set(_CRITERION_WORD_RE.findall(c2))
+        if t1 and t2:
+            overlap = len(t1 & t2)
+            if overlap >= max(2, min(len(t1), len(t2)) // 2):
+                return True
+    if check_command:
+        cmd_l = check_command.strip().lower()
+        if is_structural_file_check(check_command) and "readme" in c1:
+            return True
+        if "pytest" in cmd_l and ("pytest" in c1 or "test" in c1):
+            return True
+        if ("python -m" in cmd_l or cmd_l.startswith("python ")) and "pytest" not in cmd_l:
+            if "cli" in c1 or "python -m" in c1 or "prints" in c1 or "sample" in c1:
+                return True
+    return False
 
 
 def is_structural_file_check(command: str) -> bool:
@@ -169,6 +198,15 @@ def validate_runnable_checks(plan: Plan, task_prompt: str = "") -> list[str]:
                 f"Task requires at least {min_tests_required} tests; include `\"{min_tests_required} passed\"` "
                 "in the `pytest` check's `expected_output_contains`."
             )
+
+    # Enforce linking: when runnable_checks are present, every success_criterion must link to >= 1 check
+    if plan.runnable_checks:
+        for crit in plan.success_criteria:
+            if not any(criterion_matches(crit, chk.criterion) for chk in plan.runnable_checks):
+                issues.append(
+                    f"Success criterion {crit!r} is not linked to any runnable_check. "
+                    "Add a runnable_check whose `criterion` matches it (or consolidate redundant criteria)."
+                )
     return issues
 
 

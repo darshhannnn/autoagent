@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Any
 
 from autoagent.models import ModelRouter
-from autoagent.planner import is_expected_value_grounded, is_structural_file_check
+from autoagent.planner import criterion_matches, is_expected_value_grounded, is_structural_file_check
 from autoagent.schemas import (
     CriterionCheck,
     Plan,
@@ -57,22 +57,8 @@ def collect_workspace_snapshot(workspace_root: Path, files_changed: list[str], m
     return "\n".join(lines)
 
 
-_WORD_RE = re.compile(r"[a-z0-9_]{3,}")
-
-
-def _criterion_matches(criterion: str, check_criterion: str) -> bool:
-    c1 = criterion.strip().lower()
-    c2 = check_criterion.strip().lower()
-    if not c1 or not c2:
-        return False
-    if c1 == c2 or c1 in c2 or c2 in c1:
-        return True
-    t1 = set(_WORD_RE.findall(c1))
-    t2 = set(_WORD_RE.findall(c2))
-    if not t1 or not t2:
-        return False
-    overlap = len(t1 & t2)
-    return overlap >= max(2, min(len(t1), len(t2)) // 2)
+def _criterion_matches(criterion: str, check_criterion: str, *, check_command: str = "") -> bool:
+    return criterion_matches(criterion, check_criterion, check_command=check_command)
 
 
 def execute_runnable_checks(
@@ -173,7 +159,9 @@ class Verifier:
         reconciled: list[CriterionCheck] = []
 
         for crit in plan.success_criteria:
-            matching_checks = [cr for cr in check_results if _criterion_matches(crit, cr.criterion)]
+            matching_checks = [
+                cr for cr in check_results if _criterion_matches(crit, cr.criterion, check_command=cr.command)
+            ]
             prior = existing_by_crit.get(crit.strip().lower())
 
             if matching_checks:
@@ -260,8 +248,44 @@ class Verifier:
             if precomputed_checks is not None
             else execute_runnable_checks(plan.runnable_checks, registry, ctx, task_prompt=task_prompt)
         )
+
+        # Partition criteria: those covered by >= 1 runnable check vs those with no runnable check
+        unlinked_criteria = [
+            crit
+            for crit in plan.success_criteria
+            if not any(_criterion_matches(crit, cr.criterion, check_command=cr.command) for cr in check_results)
+        ]
+
+        # Deterministic fast path: if every success criterion links to >= 1 runnable check and all checks pass,
+        # mark done immediately WITHOUT calling the LLM critic.
+        if (
+            plan.success_criteria
+            and check_results
+            and not unlinked_criteria
+            and all(cr.passed and not cr.unverified for cr in check_results)
+        ):
+            draft = VerificationResult(
+                passed=True,
+                summary=(
+                    f"All {len(check_results)} executable check(s) passed across all "
+                    f"{len(plan.success_criteria)} linked success criteria (LLM critic skipped)."
+                ),
+            )
+            reconciled = self._reconcile_verdict(plan, draft, check_results)
+            self.router._emit_audit(
+                {
+                    "event": "critic_skipped",
+                    "reason": "all_linked_checks_passed",
+                    "checks_passed": len(check_results),
+                    "criteria_count": len(plan.success_criteria),
+                }
+            )
+            return reconciled, 0
+
+        # Call the LLM critic ONLY for criteria that have no runnable check (or when checks are absent)
+        criteria_to_judge = unlinked_criteria if unlinked_criteria else plan.success_criteria
         snapshot = collect_workspace_snapshot(workspace_root, files_changed)
-        criteria_block = "\n".join(f"- {c}" for c in plan.success_criteria)
+        criteria_block = "\n".join(f"- {c}" for c in criteria_to_judge)
         checks_block = (
             json.dumps([cr.model_dump() for cr in check_results], indent=2)
             if check_results
@@ -270,11 +294,11 @@ class Verifier:
         user_content = (
             f"Original Task:\n{task_prompt}\n\n"
             f"Plan Goal: {plan.goal}\n"
-            f"Success Criteria:\n{criteria_block}\n\n"
+            f"Success Criteria Requiring Review (no runnable check):\n{criteria_block}\n\n"
             f"Executed Runnable Checks (authoritative live results):\n{checks_block}\n\n"
             f"Execution Results:\n{json.dumps(step_results, indent=2, default=str)}\n\n"
             f"Actual Workspace Evidence:\n{snapshot}\n\n"
-            "Evaluate every criterion based on the executed checks and evidence, and return the VerificationResult JSON."
+            "Evaluate the criteria above based on the executed checks and evidence, and return the VerificationResult JSON."
         )
         messages = [
             {"role": "system", "content": _VERIFIER_SYSTEM},

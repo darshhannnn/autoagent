@@ -503,7 +503,8 @@ def test_verifier_runs_checks_in_sandbox_and_marks_unchecked_criteria_unverified
     router = ScriptedRouter(
         cfg,
         {
-            "planner": [plan],
+            # Planner retry also leaves the subjective style criterion unlinked -> critic must review it
+            "planner": [plan, plan],
             "executor": [
                 ModelResponse(
                     model="mock-exec",
@@ -936,8 +937,8 @@ def test_agent_runs_checks_early_and_replans_with_actual_vs_expected_without_cri
                 ),
                 ModelResponse(model="mock-exec", content="Fixed app.py.", total_tokens=5),
             ],
-            # Critic is only called ONCE (after checks actually pass on attempt 2!)
-            "critic": [VerificationResult(passed=True, summary="Verified EXPECTED_42")],
+            # Critic is skipped altogether once all linked checks pass!
+            "critic": [VerificationResult(passed=True, summary="Should not be called")],
         },
     )
 
@@ -946,7 +947,7 @@ def test_agent_runs_checks_early_and_replans_with_actual_vs_expected_without_cri
 
     assert res.status == TaskStatus.DONE
     assert res.replan_count == 1
-    assert sum(1 for role, _ in router.calls if role == "critic") == 1
+    assert sum(1 for role, _ in router.calls if role == "critic") == 0
     assert len(replan_prompts) == 1
     assert "WRONG_OUTPUT" in replan_prompts[0]
     assert "EXPECTED_42" in replan_prompts[0]
@@ -1045,3 +1046,70 @@ def test_agent_no_progress_detector_stops_after_identical_consecutive_check_fail
     assert "no progress" in res.error.lower()
     assert res.replan_count == 1  # Stopped early instead of burning all 3 replans!
     assert res.report_path and "no progress" in res.report_path.read_text(encoding="utf-8").lower()
+
+
+def test_verification_links_criteria_and_skips_critic_when_all_linked_checks_pass(tmp_path: Path):
+    """Planner enforces criterion->check linking; Verifier skips LLM critic when all linked checks pass."""
+    from autoagent.planner import validate_runnable_checks
+
+    cfg = make_config(tmp_path)
+    (cfg.workspace_path / "app.py").write_text("print('OK_123')\n", encoding="utf-8")
+
+    # 1. Unlinked criterion triggers planner validation error
+    unlinked_plan = Plan(
+        goal="Run app.py",
+        success_criteria=["app.py prints OK_123", "Documentation is elegant"],
+        steps=[PlanStep(id=1, description="Run app.py")],
+        runnable_checks=[
+            RunnableCheck(
+                criterion="app.py prints OK_123",
+                command="python app.py",
+                expected_exit_code=0,
+                expected_output_contains=["OK_123"],
+            )
+        ],
+    )
+    issues = validate_runnable_checks(unlinked_plan, "Run app.py so it prints OK_123")
+    assert any("not linked to any runnable_check" in i for i in issues)
+
+    # 2. All criteria linked & passing -> mark DONE with 0 critic calls
+    linked_plan = Plan(
+        goal="Run app.py",
+        success_criteria=["app.py prints OK_123"],
+        steps=[PlanStep(id=1, description="Run app.py")],
+        runnable_checks=[
+            RunnableCheck(
+                criterion="app.py prints OK_123",
+                command="python app.py",
+                expected_exit_code=0,
+                expected_output_contains=["OK_123"],
+            )
+        ],
+    )
+    assert validate_runnable_checks(linked_plan, "Run app.py so it prints OK_123") == []
+
+    router = ScriptedRouter(
+        cfg,
+        {
+            "planner": [linked_plan],
+            "executor": [
+                ModelResponse(
+                    model="mock-exec",
+                    tool_calls=[ToolCall(id="r1", name="run_shell", arguments={"command": "python app.py"})],
+                    total_tokens=5,
+                ),
+                ModelResponse(model="mock-exec", content="Ran app.py.", total_tokens=5),
+            ],
+            "critic": [],  # Empty -> would fail assertion if critic were ever called!
+        },
+    )
+    agent = AutonomousAgent(cfg, router=router, registry=build_default_registry(cfg, include_extended=False))
+    res = agent.run("Run app.py so it prints OK_123", task_id="task_skip_critic")
+
+    assert res.status == TaskStatus.DONE
+    assert sum(1 for role, _ in router.calls if role == "critic") == 0
+    assert res.verification is not None and res.verification.passed is True
+    assert all(c.effective_status == "passed" for c in res.verification.criteria_results)
+    audit_path = cfg.data_path / "tasks" / "task_skip_critic" / "audit.jsonl"
+    events = [json.loads(line) for line in audit_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+    assert any(e.get("event") == "critic_skipped" for e in events)
