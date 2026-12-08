@@ -57,6 +57,15 @@ def _check_python_syntax_warning(path: Path, content: str) -> str:
         return f" [WARNING: Python SyntaxError at line {exc.lineno}: {exc.msg}. Fix and rewrite before running.]"
 
 
+def _format_normalized_path_note(raw_path: str, norm_rel: str) -> str:
+    raw_clean = raw_path.strip().replace("\\", "/")
+    if raw_clean.startswith("./"):
+        raw_clean = raw_clean[2:]
+    if raw_clean != norm_rel:
+        return f" (normalized from '{raw_path}'; cwd is already workspace/, so use '{norm_rel}' in shell commands)"
+    return ""
+
+
 @tool
 def write_file(path: str, content: str, ctx: ToolContext | None = None) -> ToolResult:
     """Create or overwrite a text file inside the workspace. Parent directories are created automatically.
@@ -89,7 +98,9 @@ def write_file(path: str, content: str, ctx: ToolContext | None = None) -> ToolR
     target.write_text(content, encoding="utf-8")
     ctx.record_file_changed(target)
 
-    msg = f"Wrote {len(content)} characters to {path}" + _check_python_syntax_warning(target, content)
+    norm_rel = target.relative_to(ctx.workspace_root).as_posix()
+    note = _format_normalized_path_note(path, norm_rel)
+    msg = f"Wrote {len(content)} characters to {norm_rel}{note}" + _check_python_syntax_warning(target, content)
     return ToolResult(
         tool_name="write_file",
         success=True,
@@ -166,7 +177,9 @@ def edit_file(
     file_path.write_text(updated, encoding="utf-8")
     ctx.record_file_changed(file_path)
 
-    msg = f"Successfully edited {path}" + _check_python_syntax_warning(file_path, updated)
+    norm_rel = file_path.relative_to(ctx.workspace_root).as_posix()
+    note = _format_normalized_path_note(path, norm_rel)
+    msg = f"Successfully edited {norm_rel}{note}" + _check_python_syntax_warning(file_path, updated)
     return ToolResult(
         tool_name="edit_file",
         success=True,

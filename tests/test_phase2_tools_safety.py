@@ -149,10 +149,17 @@ def test_file_tools_and_path_traversal_blocked(env):
     assert r_norm.success
     assert (ws / "pkg" / "mod.py").exists()
     assert not (ws / "workspace" / "pkg" / "mod.py").exists()
+    assert "to pkg/mod.py" in r_norm.output
+    assert "normalized from 'workspace/pkg/mod.py'" in r_norm.output
+
+    r_edit_norm = reg.execute("edit_file", {"path": "workspace/pkg/mod.py", "old_str": "x = 1", "new_str": "x = 2"}, ctx)
+    assert r_edit_norm.success
+    assert "edited pkg/mod.py" in r_edit_norm.output
+    assert "normalized from 'workspace/pkg/mod.py'" in r_edit_norm.output
 
     r_norm_win = reg.execute("read_file", {"path": "workspace\\pkg\\mod.py"}, ctx)
     assert r_norm_win.success
-    assert "x = 1" in r_norm_win.output
+    assert "x = 2" in r_norm_win.output
 
     # Traversal hidden behind leading workspace/ prefix is STILL blocked!
     r_Sneaky = reg.execute("read_file", {"path": "workspace/../secret.txt"}, ctx)
