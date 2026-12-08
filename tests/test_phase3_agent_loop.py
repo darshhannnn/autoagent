@@ -11,7 +11,8 @@ import pytest
 from autoagent.agent import AutonomousAgent
 from autoagent.config import AppConfig
 from autoagent.models import ModelRouter
-from autoagent.schemas import ModelResponse, Plan, PlanStep, TaskStatus, ToolCall, VerificationResult
+from autoagent.planner import Planner
+from autoagent.schemas import ModelResponse, Plan, PlanStep, RunnableCheck, TaskStatus, ToolCall, VerificationResult
 from autoagent.tools import build_default_registry
 
 
@@ -439,3 +440,43 @@ def test_agent_resumes_from_checkpoint(tmp_path: Path):
     assert not any(role == "planner" for role, _ in router.calls)
     assert res.steps_taken == 2
     assert res.report_path and "Resumed from checkpoint at step index 1" in res.report_path.read_text(encoding="utf-8")
+
+
+def test_planner_emits_runnable_checks_and_e2e_instructions(tmp_path: Path):
+    cfg = make_config(tmp_path)
+    expected_plan = Plan(
+        goal="Build wordstats CLI",
+        success_criteria=[
+            "pytest passes all 5 tests",
+            "python -m wordstats sample.txt prints accurate word counts",
+        ],
+        steps=[
+            PlanStep(id=1, description="Create wordstats package with __init__.py and __main__.py"),
+            PlanStep(id=2, description="Run pytest and run python -m wordstats sample.txt on real sample input"),
+        ],
+        runnable_checks=[
+            RunnableCheck(
+                criterion="pytest passes all 5 tests",
+                command="pytest wordstats",
+                expected_exit_code=0,
+                expected_output_contains=["passed"],
+            ),
+            RunnableCheck(
+                criterion="python -m wordstats sample.txt prints accurate word counts",
+                command="python -m wordstats sample.txt",
+                expected_exit_code=0,
+                expected_output_contains=["hello: 3"],
+            ),
+        ],
+    )
+    router = ScriptedRouter(cfg, {"planner": [expected_plan]})
+    planner = Planner(router, tool_names=["write_file", "run_shell", "read_file"])
+    plan, _ = planner.create_plan("Build wordstats CLI in workspace/wordstats")
+
+    assert len(plan.runnable_checks) == 2
+    assert plan.runnable_checks[1].command == "python -m wordstats sample.txt"
+    assert plan.runnable_checks[1].expected_output_contains == ["hello: 3"]
+    # Verify system prompt mandates runnable checks and end-to-end execution
+    sys_prompt = router.calls[0][1][0]["content"]
+    assert "runnable_checks" in sys_prompt
+    assert "MANDATORY END-TO-END STEP" in sys_prompt

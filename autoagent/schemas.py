@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 from enum import Enum
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
@@ -61,22 +61,47 @@ class PlanStep(BaseModel):
     tools_hint: list[str] = Field(default_factory=list)
 
 
+class RunnableCheck(BaseModel):
+    criterion: str
+    command: str
+    expected_exit_code: int = 0
+    expected_output_contains: list[str] = Field(default_factory=list)
+
+
 class Plan(BaseModel):
     goal: str
     success_criteria: list[str] = Field(..., min_length=1)
     steps: list[PlanStep] = Field(..., min_length=1)
+    runnable_checks: list[RunnableCheck] = Field(default_factory=list)
 
 
 class CriterionCheck(BaseModel):
     criterion: str
     passed: bool
     evidence: str = ""
+    status: Literal["passed", "failed", "unverified"] | None = None
+
+    @property
+    def effective_status(self) -> str:
+        if self.status is not None:
+            return self.status
+        return "passed" if self.passed else "failed"
+
+
+class RunnableCheckResult(BaseModel):
+    criterion: str
+    command: str
+    passed: bool
+    exit_code: int | None = None
+    output_preview: str = ""
+    failure_reason: str = ""
 
 
 class VerificationResult(BaseModel):
     passed: bool
     summary: str
     criteria_results: list[CriterionCheck] = Field(default_factory=list)
+    check_results: list[RunnableCheckResult] = Field(default_factory=list)
     missing_or_failed: list[str] = Field(default_factory=list)
     suggested_fix: str = ""
 
