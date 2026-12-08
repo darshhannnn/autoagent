@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import json
 import re
+from pathlib import Path
 
 import httpx
 import trafilatura
@@ -10,6 +12,43 @@ from ddgs import DDGS
 
 from autoagent.schemas import ToolResult
 from autoagent.tools import ToolContext, tool
+
+_PROMPT_URL_RE = re.compile(r"https?://[^\s<>\"'\)\]\*`]+", re.IGNORECASE)
+_URL_TRIM = ".,;:!?)]>*_`'\""
+
+
+def _norm_web_url(url: str) -> str:
+    cleaned = url.strip().lstrip("(<[*_`'\"").rstrip(_URL_TRIM)
+    cleaned = cleaned.split("#", 1)[0].rstrip("/")
+    m = re.match(r"^(https?://[^/]+)(.*)$", cleaned, re.IGNORECASE)
+    return (m.group(1).lower() + m.group(2)) if m else cleaned.lower()
+
+
+def _load_web_audit_state(audit_log_path: Path | None) -> tuple[set[str], set[str]]:
+    """Return (prior_normalized_search_queries, allowed_normalized_urls_from_search) from audit.jsonl."""
+    queries: set[str] = set()
+    urls: set[str] = set()
+    if audit_log_path is None or not audit_log_path.exists():
+        return queries, urls
+    for line in audit_log_path.read_text(encoding="utf-8", errors="replace").splitlines():
+        if not line.strip():
+            continue
+        try:
+            ev = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if ev.get("event") != "tool_call" or not ev.get("success"):
+            continue
+        if ev.get("tool") == "web_search":
+            q = (ev.get("arguments") or {}).get("query") if isinstance(ev.get("arguments"), dict) else ""
+            if isinstance(q, str) and q.strip():
+                queries.add(" ".join(q.strip().lower().split()))
+            for u in ev.get("urls") or []:
+                if isinstance(u, str) and u.strip():
+                    urls.add(_norm_web_url(u))
+            for raw_u in _PROMPT_URL_RE.findall(str(ev.get("output_preview") or "")):
+                urls.add(_norm_web_url(raw_u))
+    return queries, urls
 
 _SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?])\s+")
 _INFO_FACT_RE = re.compile(
@@ -88,13 +127,26 @@ def extract_source_note(
 
 
 @tool
-def web_search(query: str, max_results: int = 5) -> ToolResult:
+def web_search(query: str, max_results: int = 5, ctx: ToolContext | None = None) -> ToolResult:
     """Search the web using DuckDuckGo and return titles, URLs, and snippets.
 
     Args:
         query: Search query string.
         max_results: Maximum number of results to return (default 5).
     """
+    if ctx is not None and ctx.audit_logger is not None:
+        norm_q = " ".join(query.strip().lower().split())
+        prior_queries, _ = _load_web_audit_state(ctx.audit_logger.log_path)
+        if norm_q and norm_q in prior_queries:
+            return ToolResult(
+                tool_name="web_search",
+                success=False,
+                error=(
+                    f"Search query {query!r} was already executed in this task. "
+                    "Vary your search query with different keywords or angles to find new sources."
+                ),
+            )
+
     limit = max(1, min(int(max_results), 20))
     try:
         with DDGS() as ddgs:
@@ -133,6 +185,22 @@ def fetch_url(url: str, max_chars: int = 4000, ctx: ToolContext | None = None) -
     """
     if not url.startswith(("http://", "https://")):
         return ToolResult(tool_name="fetch_url", success=False, error="URL must start with http:// or https://")
+
+    # Enforce URL provenance on fetch: only allow URLs returned by web_search in this task or present in the user prompt
+    if ctx is not None and ctx.audit_logger is not None:
+        _, allowed_urls = _load_web_audit_state(ctx.audit_logger.log_path)
+        for raw_u in _PROMPT_URL_RE.findall(ctx.task_prompt or ""):
+            allowed_urls.add(_norm_web_url(raw_u))
+        if _norm_web_url(url) not in allowed_urls:
+            return ToolResult(
+                tool_name="fetch_url",
+                success=False,
+                error=(
+                    f"Refused to fetch unverified URL {url!r}: it was not returned by web_search in this task "
+                    "and is not in the user prompt. Do not guess URLs — call web_search with a different query "
+                    "and fetch an exact URL returned by web_search."
+                ),
+            )
 
     headers = {
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) autoagent/0.1",

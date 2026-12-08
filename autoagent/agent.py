@@ -223,6 +223,7 @@ class AutonomousAgent:
             approval_callback=self.approval_callback,
             router=self.router,
             non_interactive=self.non_interactive,
+            task_prompt=task_prompt,
         )
 
         # Optional context manager (Phase 6)

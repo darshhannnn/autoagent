@@ -125,6 +125,54 @@ def test_web_search_and_fetch_url(monkeypatch: pytest.MonkeyPatch, tmp_path: Pat
         assert "no readable article text" in r_js.error.lower()
 
 
+def test_fetch_url_allowlist_and_repeated_search_query_rejected(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
+    """fetch_url rejects guessed URLs not from web_search/prompt; repeated identical web_search queries are rejected."""
+    from autoagent.safety import AuditLogger
+
+    ctx = make_ctx(tmp_path)
+    ctx.audit_logger = AuditLogger(tmp_path / "data" / "audit.jsonl", task_id="t_web_guard")
+    ctx.task_prompt = "Summarize https://prompt-allowed.example.com/spec and search for more."
+    reg = build_default_registry()
+
+    class FakeDDGS:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def text(self, query: str, max_results: int = 5):
+            return [
+                {"title": "Guide", "href": "https://search-result.example.com/guide", "body": "Helpful guide."},
+            ]
+
+    monkeypatch.setattr(web_mod, "DDGS", FakeDDGS)
+
+    # 1. Guessed URL before searching is rejected
+    r_guess = reg.execute("fetch_url", {"url": "https://guessed.example.com/fake"}, ctx)
+    assert not r_guess.success
+    assert "not returned by web_search" in r_guess.error
+
+    # 2. First search succeeds; repeated identical search query (case/whitespace insensitive) is rejected!
+    r_s1 = reg.execute("web_search", {"query": "8GB VRAM LLM guide"}, ctx)
+    assert r_s1.success
+    r_s2 = reg.execute("web_search", {"query": "  8gb   vram llm guide "}, ctx)
+    assert not r_s2.success
+    assert "already executed" in r_s2.error and "vary" in r_s2.error.lower()
+
+    # 3. Fetching the search result URL AND the prompt URL both succeed
+    with respx.mock:
+        html_ok = "<html><body><article><h1>Local LLM Guide</h1><p>" + ("Detailed quantization guidance. " * 20) + "</p></article></body></html>"
+        respx.get("https://search-result.example.com/guide").mock(
+            return_value=httpx.Response(200, headers={"content-type": "text/html"}, text=html_ok)
+        )
+        respx.get("https://prompt-allowed.example.com/spec").mock(
+            return_value=httpx.Response(200, headers={"content-type": "text/html"}, text=html_ok)
+        )
+        assert reg.execute("fetch_url", {"url": "https://search-result.example.com/guide"}, ctx).success
+        assert reg.execute("fetch_url", {"url": "https://prompt-allowed.example.com/spec"}, ctx).success
+
+
 def test_browser_tools_mocked_and_sandboxed(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
     ctx = make_ctx(tmp_path)
     reg = build_default_registry()
