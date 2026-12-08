@@ -4,10 +4,45 @@ from __future__ import annotations
 
 import importlib.metadata
 import re
+from pathlib import Path
 
 from autoagent.models import strip_thinking
 from autoagent.schemas import ToolResult
 from autoagent.tools import ToolContext, tool
+
+
+def _collect_workspace_py_context(
+    workspace_root: Path,
+    exclude_rel_paths: set[str],
+    *,
+    max_total_chars: int = 6000,
+    max_file_chars: int = 2000,
+) -> str:
+    """Gather existing workspace .py files as compact read-only context for sibling imports."""
+    if not workspace_root.exists():
+        return ""
+    skip_dirs = {"__pycache__", ".venv", "venv", ".git", ".pytest_cache"}
+    blocks: list[str] = []
+    used = 0
+    for fp in sorted(workspace_root.rglob("*.py")):
+        if any(part in skip_dirs for part in fp.parts):
+            continue
+        rel = fp.relative_to(workspace_root).as_posix()
+        if rel in exclude_rel_paths:
+            continue
+        try:
+            text = fp.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        snippet = text[:max_file_chars]
+        if len(text) > max_file_chars:
+            snippet += "\n# ... [truncated]"
+        block = f"--- Read-only workspace file: {rel} ---\n{snippet}"
+        if used + len(block) > max_total_chars:
+            break
+        blocks.append(block)
+        used += len(block)
+    return "\n\n".join(blocks)
 
 
 def _installed_packages_summary() -> str:
@@ -32,6 +67,7 @@ FILE: example.py
 Rules:
 - All file paths MUST be relative paths inside the workspace (no '..' or absolute paths).
 - Output the complete, runnable file content (never truncate or use placeholders like `...`).
+- Match existing workspace module paths (e.g., `from wordstats.word_freq import ...`) and function/class names EXACTLY as shown in the Read-only Workspace Context below.
 - Ensure Python code handles UTF-8 encoding safely on Windows (`encoding="utf-8"`).
 - Use Python standard library modules or packages installed in the active environment.
 """
@@ -84,13 +120,18 @@ def delegate_to_coder(
         )
 
     existing_context_parts: list[str] = []
+    target_rel_set: set[str] = set()
     for rel in target_files or []:
         target = ctx.safety.resolve_workspace_path(rel)
+        norm_rel = target.relative_to(ctx.workspace_root).as_posix()
+        target_rel_set.add(norm_rel)
         if target.exists() and target.is_file():
             text = target.read_text(encoding="utf-8", errors="replace")
-            existing_context_parts.append(f"--- Existing file: {rel} ---\n{text[:8000]}")
+            existing_context_parts.append(f"--- Existing target file: {norm_rel} ---\n{text[:8000]}")
         else:
-            existing_context_parts.append(f"--- Target file (create this file): {rel} ---")
+            existing_context_parts.append(f"--- Target file (create this file): {norm_rel} ---")
+
+    sibling_py_context = _collect_workspace_py_context(ctx.workspace_root, target_rel_set)
 
     user_prompt = (
         f"Coding Subtask:\n{task_description}\n"
@@ -98,7 +139,12 @@ def delegate_to_coder(
         "(Only import modules from the Python standard library or the installed packages listed above.)\n"
     )
     if existing_context_parts:
-        user_prompt += "\nFile Context:\n" + "\n\n".join(existing_context_parts)
+        user_prompt += "\nTarget File Context:\n" + "\n\n".join(existing_context_parts)
+    if sibling_py_context:
+        user_prompt += (
+            "\n\nExisting Workspace Python Files (read-only context — match exact module paths and function names):\n"
+            + sibling_py_context
+        )
 
     messages = [
         {"role": "system", "content": _CODER_SYSTEM},

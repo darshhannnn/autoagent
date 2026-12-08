@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
+import ast
 import difflib
 import fnmatch
 import re
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 
+from autoagent.safety import build_scrubbed_env
 from autoagent.schemas import ToolResult
 from autoagent.tools import ToolContext, tool
 
@@ -46,15 +49,107 @@ def read_file(
     return ToolResult(tool_name="read_file", success=True, output=content)
 
 
-def _check_python_syntax_warning(path: Path, content: str) -> str:
-    """Return a non-blocking syntax warning string ONLY for .py files."""
+def _is_main_guard(node: ast.stmt) -> bool:
+    if not isinstance(node, ast.If):
+        return False
+    test = node.test
+    if isinstance(test, ast.Compare) and isinstance(test.left, ast.Name) and test.left.id == "__name__":
+        return True
+    return False
+
+
+def _has_top_level_side_effects(tree: ast.Module) -> bool:
+    for stmt in tree.body:
+        if isinstance(stmt, (ast.Import, ast.ImportFrom, ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Pass)):
+            continue
+        if _is_main_guard(stmt):
+            continue
+        if isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Constant) and isinstance(stmt.value.value, str):
+            continue  # Module docstring
+        # Simple constant/container assignments are safe; top-level calls may have side effects
+        for sub in ast.walk(stmt):
+            if isinstance(sub, ast.Call):
+                return True
+    return False
+
+
+def _dotted_module_name(workspace_root: Path, file_path: Path) -> str:
+    rel = file_path.resolve().relative_to(workspace_root.resolve())
+    parts = list(rel.with_suffix("").parts)
+    if parts and parts[-1] == "__init__":
+        parts = parts[:-1]
+    return ".".join(parts)
+
+
+def _check_python_syntax_and_imports(workspace_root: Path, path: Path, content: str) -> str:
+    """Run AST syntax + circular-import check and sandboxed import verification ONLY for .py files."""
     if path.suffix.lower() != ".py":
         return ""
     try:
-        compile(content, str(path), "exec")
-        return ""
+        tree = ast.parse(content, filename=str(path))
     except SyntaxError as exc:
         return f" [WARNING: Python SyntaxError at line {exc.lineno}: {exc.msg}. Fix and rewrite before running.]"
+
+    dotted = _dotted_module_name(workspace_root, path)
+    # 1. AST circular self-import check
+    if dotted:
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    if alias.name == dotted:
+                        return (
+                            f" [WARNING: Circular self-import detected: '{dotted}' imports itself. "
+                            "Remove the self-import immediately.]"
+                        )
+            elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module == dotted:
+                return (
+                    f" [WARNING: Circular self-import detected: '{dotted}' imports from itself "
+                    f"(`from {node.module} import ...`). Remove the self-import immediately.]"
+                )
+
+    # 2. Sandboxed subprocess import check (scrubbed env + cwd=workspace_root + PYTHONPATH=workspace_root)
+    env = build_scrubbed_env(Path(sys.executable).resolve().parent, workspace_root=workspace_root)
+    has_side_effects = _has_top_level_side_effects(tree)
+
+    if dotted and not has_side_effects and path.stem != "__main__":
+        check_cmd = [sys.executable, "-c", "import importlib, sys; importlib.import_module(sys.argv[1])", dotted]
+    else:
+        # Execute only top-level import statements so side-effectful scripts aren't run on write
+        import_lines: list[str] = []
+        for stmt in tree.body:
+            if isinstance(stmt, ast.Import):
+                import_lines.append(ast.unparse(stmt))
+            elif isinstance(stmt, ast.ImportFrom):
+                if stmt.level > 0 and "." in dotted:
+                    pkg = dotted.rsplit(".", 1)[0]
+                    mod = f"{pkg}.{stmt.module}" if stmt.module else pkg
+                    names = ", ".join(a.name for a in stmt.names)
+                    import_lines.append(f"from {mod} import {names}")
+                elif stmt.level == 0:
+                    import_lines.append(ast.unparse(stmt))
+        if not import_lines:
+            return ""
+        check_cmd = [sys.executable, "-c", "\n".join(import_lines)]
+
+    try:
+        proc = subprocess.run(
+            check_cmd,
+            cwd=str(workspace_root.resolve()),
+            env=env,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=5.0,
+        )
+    except Exception:
+        return ""
+
+    if proc.returncode != 0:
+        err_lines = [ln.strip() for ln in (proc.stderr or proc.stdout or "").splitlines() if ln.strip()]
+        summary = err_lines[-1] if err_lines else f"exit code {proc.returncode}"
+        return f" [WARNING: Python import check failed for '{dotted or path.name}': {summary}. Fix imports before proceeding.]"
+    return ""
 
 
 def _format_normalized_path_note(raw_path: str, norm_rel: str) -> str:
@@ -100,7 +195,9 @@ def write_file(path: str, content: str, ctx: ToolContext | None = None) -> ToolR
 
     norm_rel = target.relative_to(ctx.workspace_root).as_posix()
     note = _format_normalized_path_note(path, norm_rel)
-    msg = f"Wrote {len(content)} characters to {norm_rel}{note}" + _check_python_syntax_warning(target, content)
+    msg = f"Wrote {len(content)} characters to {norm_rel}{note}" + _check_python_syntax_and_imports(
+        ctx.workspace_root, target, content
+    )
     return ToolResult(
         tool_name="write_file",
         success=True,
@@ -179,7 +276,9 @@ def edit_file(
 
     norm_rel = file_path.relative_to(ctx.workspace_root).as_posix()
     note = _format_normalized_path_note(path, norm_rel)
-    msg = f"Successfully edited {norm_rel}{note}" + _check_python_syntax_warning(file_path, updated)
+    msg = f"Successfully edited {norm_rel}{note}" + _check_python_syntax_and_imports(
+        ctx.workspace_root, file_path, updated
+    )
     return ToolResult(
         tool_name="edit_file",
         success=True,

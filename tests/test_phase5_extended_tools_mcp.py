@@ -127,6 +127,8 @@ def test_browser_tools_mocked_and_sandboxed(monkeypatch: pytest.MonkeyPatch, tmp
 
 
 def test_delegate_to_coder_write_syntax_retry_and_traversal_block(tmp_path: Path):
+    seen_prompts: list[str] = []
+
     class FakeRouter:
         def __init__(self, responses: list[str]):
             self.responses = list(responses)
@@ -135,7 +137,13 @@ def test_delegate_to_coder_write_syntax_retry_and_traversal_block(tmp_path: Path
         def chat(self, role: str, messages: Any, **kwargs: Any):
             assert role == "coder"
             self.calls += 1
+            seen_prompts.append(str(messages[-1].get("content", "")))
             return ModelResponse(model="qwen2.5-coder:7b", content=self.responses.pop(0), total_tokens=30)
+
+    # Pre-seed a sibling workspace .py file to verify delegate_to_coder injects it as read-only context
+    ctx = make_ctx(tmp_path)
+    (ctx.workspace_root / "pkg").mkdir()
+    (ctx.workspace_root / "pkg" / "core.py").write_text("def real_count_fn(path: str):\n    return {}\n", encoding="utf-8")
 
     # 1. Write new file with syntax-error retry on first response
     router = FakeRouter(
@@ -144,12 +152,15 @@ def test_delegate_to_coder_write_syntax_retry_and_traversal_block(tmp_path: Path
             "FILE: calc.py\n```python\ndef add(a, b):\n    return a + b\n```",
         ]
     )
-    ctx = make_ctx(tmp_path, router=router)
+    ctx.router = router
     reg = build_default_registry()
     res = reg.execute("delegate_to_coder", {"task_description": "Create calc.py", "target_files": ["calc.py"]}, ctx)
     assert res.success
     assert router.calls == 2
     assert "def add(a, b):" in (ctx.workspace_root / "calc.py").read_text(encoding="utf-8")
+    # Sibling .py context was passed read-only so coder sees exact module/function names!
+    assert "pkg/core.py" in seen_prompts[0]
+    assert "real_count_fn" in seen_prompts[0]
 
     # 2. Traversal blocked
     ctx.router = FakeRouter(["FILE: ../evil.py\n```python\nprint('nope')\n```"])

@@ -375,3 +375,28 @@ def test_write_file_unescape_only_when_zero_real_newlines(env):
     r_bad_py = reg.execute("write_file", {"path": "broken.py", "content": "def broken(:\n    pass\n"}, ctx)
     assert r_bad_py.success
     assert "Python SyntaxError" in r_bad_py.output
+
+    # Case 4: Missing-module import check and circular self-import check on .py files
+    r_missing = reg.execute("write_file", {"path": "bad_imp.py", "content": "from definitely_missing_pkg_xyz import foo\n"}, ctx)
+    assert r_missing.success
+    assert "Python import check failed" in r_missing.output
+    assert "definitely_missing_pkg_xyz" in r_missing.output
+
+    (ws / "pkg2").mkdir()
+    (ws / "pkg2" / "__init__.py").write_text("", encoding="utf-8")
+    r_circ = reg.execute(
+        "write_file",
+        {"path": "pkg2/mod.py", "content": "from pkg2.mod import helper\ndef helper():\n    return 1\n"},
+        ctx,
+    )
+    assert r_circ.success
+    assert "Circular self-import detected" in r_circ.output
+
+    # Valid edit fixing circular import clears warning
+    r_fix = reg.execute(
+        "edit_file",
+        {"path": "pkg2/mod.py", "old_str": "from pkg2.mod import helper\n", "new_str": ""},
+        ctx,
+    )
+    assert r_fix.success
+    assert "WARNING:" not in r_fix.output
