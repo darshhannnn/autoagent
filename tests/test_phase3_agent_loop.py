@@ -809,6 +809,20 @@ def test_structural_readme_check_passes_nonempty_and_fails_empty(tmp_path: Path)
     assert res_empty[0].passed is False
     assert "empty" in res_empty[0].failure_reason.lower()
 
+    # README with balanced ``` code fences passes; unbalanced ``` fails!
+    (cfg.workspace_path / "README.md").write_text(
+        "# WordStats\n\n```bash\npython -m wordstats sample.txt\n```\n", encoding="utf-8"
+    )
+    res_bal = execute_runnable_checks([chk], reg, ctx, task_prompt="Write a README.md")
+    assert res_bal[0].passed is True
+
+    (cfg.workspace_path / "README.md").write_text(
+        "# WordStats\n\n## Usage\n```bash\npython -m wordstats sample.txt\n", encoding="utf-8"
+    )
+    res_unbal = execute_runnable_checks([chk], reg, ctx, task_prompt="Write a README.md")
+    assert res_unbal[0].passed is False
+    assert "unbalanced" in res_unbal[0].failure_reason.lower()
+
 
 def test_verifier_marks_invented_expected_output_unverified_and_blocks_done(tmp_path: Path):
     cfg = make_config(tmp_path)

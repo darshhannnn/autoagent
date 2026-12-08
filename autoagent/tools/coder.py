@@ -57,12 +57,19 @@ _CODER_SYSTEM = """You are the specialized Coder model for autoagent.
 Given a coding subtask and optional existing file contents, produce complete, clean, bug-free source files.
 
 Output format (FOLLOW EXACTLY):
-For each file to create or update, output a header line `FILE: <relative_path>` immediately followed by a fenced code block containing the FULL file content:
+For each file to create or update, wrap its FULL content between sentinel lines `=== FILE: <relative_path> ===` and `=== END FILE ===`.
+Do NOT wrap files in outer markdown ``` code fences (this ensures Markdown files like README.md containing ``` blocks are never truncated):
 
-FILE: example.py
-```python
+=== FILE: example.py ===
 # complete file content here
+=== END FILE ===
+
+=== FILE: README.md ===
+# Example
+```bash
+python example.py
 ```
+=== END FILE ===
 
 Rules:
 - All file paths MUST be relative paths inside the workspace (no '..' or absolute paths).
@@ -72,22 +79,39 @@ Rules:
 - Use Python standard library modules or packages installed in the active environment.
 """
 
-_FILE_BLOCK_RE = re.compile(
+_SENTINEL_BLOCK_RE = re.compile(
+    r"(?:^|\n)[ \t]*===\s*FILE:\s*([^\n=]+?)\s*===[ \t]*\r?\n(.*?)(?:\r?\n)?[ \t]*===\s*END\s+FILE\s*===",
+    re.DOTALL,
+)
+_LEGACY_FILE_BLOCK_RE = re.compile(
     r"(?:^|\n)\s*(?:###\s*)?(?:\*\*)?FILE:\s*`?([^\n`]+?)`?(?:\*\*)?\s*\n+```[a-zA-Z0-9_+-]*\n(.*?)```",
     re.DOTALL,
 )
 _ANY_FENCE_RE = re.compile(r"```[a-zA-Z0-9_+-]*\n(.*?)```", re.DOTALL)
 
 
+def count_markdown_fence_lines(text: str) -> int:
+    """Count lines starting with ``` (markdown code fence delimiters)."""
+    return sum(1 for line in text.splitlines() if line.lstrip().startswith("```"))
+
+
 def parse_coder_files(text: str, default_target: str | None = None) -> list[tuple[str, str]]:
-    """Extract (relative_path, content) pairs from markdown FILE: fenced blocks."""
+    """Extract (relative_path, content) pairs from sentinel `=== FILE: path ===` blocks (with legacy fence fallback)."""
     cleaned = strip_thinking(text)
-    matches = _FILE_BLOCK_RE.findall(cleaned)
     results: list[tuple[str, str]] = []
-    for raw_path, body in matches:
-        p = raw_path.strip().strip("'\"")
+
+    # 1. Preferred sentinel format (safe for Markdown files with nested ``` code blocks)
+    for raw_path, body in _SENTINEL_BLOCK_RE.findall(cleaned):
+        p = raw_path.strip().strip("`'\"")
         if p:
             results.append((p, body))
+
+    # 2. Legacy fallback if model ignored sentinel format
+    if not results:
+        for raw_path, body in _LEGACY_FILE_BLOCK_RE.findall(cleaned):
+            p = raw_path.strip().strip("'\"")
+            if p:
+                results.append((p, body))
 
     if not results and default_target:
         fence = _ANY_FENCE_RE.search(cleaned)
@@ -170,8 +194,8 @@ def delegate_to_coder(
                     {
                         "role": "user",
                         "content": (
-                            "No `FILE: <path>` fenced code block was found in your output. "
-                            "Respond with `FILE: <relative_path>` followed by a fenced ``` code block."
+                            "No `=== FILE: <path> ===` ... `=== END FILE ===` block was found in your output. "
+                            "Respond with each file wrapped between `=== FILE: <relative_path> ===` and `=== END FILE ===`."
                         ),
                     },
                 ]
@@ -179,27 +203,34 @@ def delegate_to_coder(
             return ToolResult(
                 tool_name="delegate_to_coder",
                 success=False,
-                error="Coder model did not return any FILE: code blocks.",
+                error="Coder model did not return any === FILE: ... === blocks.",
             )
 
-        # Validate Python syntax before writing; retry once if SyntaxError found
-        syntax_errors: list[str] = []
+        # Validate Python syntax and balanced markdown fences before writing; retry once on error
+        validation_errors: list[str] = []
         for rel_path, content in parsed_files:
-            if rel_path.lower().endswith(".py"):
+            lower_p = rel_path.lower()
+            if lower_p.endswith(".py"):
                 try:
                     compile(content, rel_path, "exec")
                 except SyntaxError as exc:
-                    syntax_errors.append(f"{rel_path} line {exc.lineno}: {exc.msg}")
+                    validation_errors.append(f"{rel_path} line {exc.lineno}: {exc.msg}")
+            elif lower_p.endswith(".md"):
+                fences = count_markdown_fence_lines(content)
+                if fences % 2 != 0:
+                    validation_errors.append(
+                        f"{rel_path}: unbalanced markdown code fence lines (``` count={fences}, expected even)"
+                    )
 
-        if syntax_errors and attempt == 0:
+        if validation_errors and attempt == 0:
             messages = messages + [
                 {"role": "assistant", "content": resp.content},
                 {
                     "role": "user",
                     "content": (
-                        "Your Python code has syntax errors:\n"
-                        + "\n".join(syntax_errors)
-                        + "\nPlease return the complete, syntax-valid FILE: code block(s)."
+                        "Your generated files have errors:\n"
+                        + "\n".join(validation_errors)
+                        + "\nPlease return the complete, corrected `=== FILE: <path> ===` ... `=== END FILE ===` block(s)."
                     ),
                 },
             ]

@@ -170,10 +170,42 @@ def test_delegate_to_coder_write_syntax_retry_and_traversal_block(tmp_path: Path
     assert "real_count_fn" in seen_prompts[0]
 
     # 2. Traversal blocked
-    ctx.router = FakeRouter(["FILE: ../evil.py\n```python\nprint('nope')\n```"])
+    ctx.router = FakeRouter(["=== FILE: ../evil.py ===\nprint('nope')\n=== END FILE ==="])
     res3 = reg.execute("delegate_to_coder", {"task_description": "Bad"}, ctx)
     assert not res3.success
     assert not (ctx.workspace_root.parent / "evil.py").exists()
+
+    # 3. Sentinel multi-file output preserves nested ``` fences inside README.md without truncation
+    sentinel_multi = (
+        "=== FILE: pkg/helper.py ===\n"
+        "def helper():\n"
+        "    return 42\n"
+        "=== END FILE ===\n\n"
+        "=== FILE: README.md ===\n"
+        "# WordStats\n\n"
+        "## Usage\n\n"
+        "```bash\n"
+        "python -m wordstats sample.txt\n"
+        "```\n\n"
+        "## Tests\n\n"
+        "```bash\n"
+        "pytest\n"
+        "```\n"
+        "=== END FILE ===\n"
+    )
+    ctx.router = FakeRouter([sentinel_multi])
+    res4 = reg.execute(
+        "delegate_to_coder",
+        {"task_description": "Write helper and README", "target_files": ["pkg/helper.py", "README.md"]},
+        ctx,
+    )
+    assert res4.success
+    readme_text = (ctx.workspace_root / "README.md").read_text(encoding="utf-8")
+    assert "## Usage" in readme_text
+    assert "## Tests" in readme_text
+    assert "python -m wordstats sample.txt" in readme_text
+    assert "pytest" in readme_text
+    assert (ctx.workspace_root / "pkg" / "helper.py").read_text(encoding="utf-8").strip() == "def helper():\n    return 42"
 
 
 def test_mcp_client_real_stdio_server(tmp_path: Path):

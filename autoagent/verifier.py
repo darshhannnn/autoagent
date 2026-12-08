@@ -122,6 +122,12 @@ def execute_runnable_checks(
             stripped = output.strip()
             if not stripped or stripped.startswith("(exit code 0, no output)"):
                 failures.append("File exists but is empty")
+            else:
+                fence_count = sum(1 for line in output.splitlines() if line.lstrip().startswith("```"))
+                if fence_count % 2 != 0:
+                    failures.append(
+                        f"Unbalanced markdown code fence lines (``` count={fence_count}, expected even number)"
+                    )
 
         # Only enforce grounded expected_output_contains; invented guesses mark the check unverified
         grounded_expected = [s for s in effective_expected if s not in ungrounded]
