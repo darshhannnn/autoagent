@@ -129,6 +129,10 @@ def write_task_report(
                 mark = "UNVERIFIED" if chk.unverified else ("PASS" if chk.passed else "FAIL")
                 detail = chk.failure_reason if (not chk.passed or chk.unverified) else f"exit={chk.exit_code}"
                 lines.append(f"- [{mark}] `{chk.command}` ({detail})")
+        if verification.flagged_claims:
+            lines.extend(["", "### Flagged Claims", ""])
+            for fc in verification.flagged_claims:
+                lines.append(f"- {fc}")
         if verification.missing_or_failed:
             lines.append("")
             lines.append("**Missing / Failed:** " + "; ".join(verification.missing_or_failed))

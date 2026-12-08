@@ -11,6 +11,7 @@ from typing import Any
 from autoagent.models import ModelRouter
 from autoagent.planner import criterion_matches, is_expected_value_grounded, is_structural_file_check
 from autoagent.schemas import (
+    ClaimEntailmentResult,
     CriterionCheck,
     Plan,
     RunnableCheck,
@@ -207,12 +208,247 @@ def _extract_sources_section(report_text: str) -> str:
     return rest[: next_h.start()] if next_h else rest
 
 
+_NUM_UNIT_RE = re.compile(
+    r"\b\d+(?:\.\d+)?(?:\s*[-–]\s*\d+(?:\.\d+)?)?\s*"
+    r"(?:gb|gib|mb|mib|kb|tb|%|tok/s|tokens?/s|tokens?|bits?|-bit|billion|million)\b|"
+    r"\b\d+(?:\.\d+)?[bk]\b|"
+    r"\bQ[2-8]_[0-9A-Z_]+\b|"
+    r"\b(?:FP(?:16|32|8)|INT[48])\b",
+    re.IGNORECASE,
+)
+_MODEL_NAME_RE = re.compile(
+    r"(?i)\b(?:"
+    r"GPT-\d+(?:\.\d+)?|"
+    r"Qwen\s*\d+(?:\.\d+)?(?:\s*[-:]?\s*(?:Coder\s*)?\d+(?:\.\d+)?[Bb])?|"
+    r"Llama\s*\d+(?:\.\d+)?(?:\s+\d+(?:\.\d+)?[Bb])?|"
+    r"Mistral\s*\d*(?:\.\d+)?(?:\s+\d+(?:\.\d+)?[Bb])?|"
+    r"Gemma\s*\d+(?:\.\d+)?(?:\s+\d+(?:\.\d+)?[Bb])?|"
+    r"Phi-\d+(?:\.\d+)?(?:\s*Mini)?|"
+    r"DeepSeek[-\s]?R1(?:\s+\d+(?:\.\d+)?[Bb])?|"
+    r"Granite\s*\d+(?:\.\d+)?(?:\s+Tiny)?|"
+    r"TinyLlama(?:\s+\d+(?:\.\d+)?[Bb])?|"
+    r"SmolLM\d*(?:\s+\d+(?:\.\d+)?[Bb])?|"
+    r"Claude\s+\d+(?:\.\d+)?|"
+    r"Gemini\s+\d+(?:\.\d+)?"
+    r")\b"
+)
+_CLAIM_SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?])\s+|\n+")
+
+
+def _normalize_claim_token(token: str) -> str:
+    t = token.strip().lower().replace("–", "-")
+    t = re.sub(r"\s+", "", t)
+    t = t.replace("-", "")
+    return t
+
+
+def _token_present_in_corpus(token: str, corpus_lower: str, corpus_compact: str) -> bool:
+    """Check whether a number-with-unit or model name appears in the fetched page corpus."""
+    norm = _normalize_claim_token(token)
+    if not norm:
+        return True
+    if norm in corpus_compact:
+        return True
+    # Handle percentages (e.g. "20%" vs "20 percent")
+    if norm.endswith("%"):
+        num_part = norm[:-1]
+        if f"{num_part}%" in corpus_compact or f"{num_part} percent" in corpus_lower:
+            return True
+    # Handle k-context shorthand (e.g. "32k" <-> "32768", "4k" <-> "4096", "16k" <-> "16384", "8k" <-> "8192")
+    k_map = {"2k": "2048", "4k": "4096", "8k": "8192", "16k": "16384", "32k": "32768", "64k": "65536", "128k": "131072"}
+    if norm in k_map and k_map[norm] in corpus_compact:
+        return True
+    for k_short, k_full in k_map.items():
+        if norm.startswith(k_full) and k_short in corpus_compact:
+            return True
+    # Handle "-bit" vs "four-bit"/"4 bit"
+    bit_words = {"4bit": "fourbit", "8bit": "eightbit", "16bit": "sixteenbit", "5bit": "fivebit", "3bit": "threebit"}
+    if norm in bit_words and bit_words[norm] in corpus_compact:
+        return True
+    # Handle "7 billion" <-> "7b"
+    m_bil = re.fullmatch(r"(\d+(?:\.\d+)?)billion", norm)
+    if m_bil and f"{m_bil.group(1)}b" in corpus_compact:
+        return True
+    # Handle model names with ":" vs space (e.g. "qwen3.5:9b" vs "qwen 3.5 9b")
+    alnum = re.sub(r"[^a-z0-9]+", "", token.lower())
+    if len(alnum) >= 4 and not norm.endswith("%") and re.search(r"[a-z]", alnum) and re.search(r"\d", alnum):
+        # Only use pure alnum collapse for model names (contains letter + digit and not a plain unit like 16gb)
+        if not re.fullmatch(r"\d+(?:\.\d+)?(?:gb|gib|mb|mib|kb|tb|k|b|bit|bits|toks|tokens)", alnum):
+            corpus_alnum = re.sub(r"[^a-z0-9]+", "", corpus_lower)
+            if alnum in corpus_alnum:
+                return True
+    return False
+
+
+def _select_relevant_excerpts(sentence: str, fetched_pages: list[tuple[str, str]], max_excerpts: int = 2) -> list[str]:
+    """Select the top keyword-matching short excerpts from fetched pages for a flagged sentence."""
+    keywords = {w for w in re.findall(r"[a-z0-9_]{3,}", sentence.lower()) if w not in {"the", "and", "for", "with", "that", "from", "this"}}
+    scored: list[tuple[int, str]] = []
+    for src_url, page_text in fetched_pages:
+        for para in re.split(r"\n{1,}", page_text):
+            p = para.strip()
+            if len(p) < 30:
+                continue
+            p_words = set(re.findall(r"[a-z0-9_]{3,}", p.lower()))
+            overlap = len(keywords & p_words)
+            if overlap > 0:
+                scored.append((overlap, f"[{src_url}] {p[:320]}"))
+    scored.sort(key=lambda x: -x[0])
+    return [text for _, text in scored[:max_excerpts]]
+
+
+def check_report_claim_grounding(
+    report_text: str,
+    fetched_pages: list[tuple[str, str]],
+    task_prompt: str,
+    *,
+    router: ModelRouter | None = None,
+) -> tuple[RunnableCheckResult, list[str]]:
+    """Extract numbers-with-units and model names from report body; flag ungrounded claims and verify flagged sentences via critic."""
+    # Restrict body to everything before ## Sources
+    m_src = re.search(r"(?im)^##\s+sources\s*$", report_text)
+    body = report_text[: m_src.start()] if m_src else report_text
+    if not fetched_pages:
+        return (
+            RunnableCheckResult(
+                criterion="Body claims (numbers-with-units and model names) are grounded in fetched sources",
+                command="report-check:claim-grounding:report.md",
+                passed=True,
+                exit_code=0,
+                output_preview="No fetched pages to ground against.",
+            ),
+            [],
+        )
+
+    corpus_lower = "\n".join(text for _, text in fetched_pages).lower()
+    corpus_compact = re.sub(r"[\s\-–:,]+", "", corpus_lower)
+    prompt_lower = (task_prompt or "").lower()
+    prompt_compact = re.sub(r"[\s\-–:,]+", "", prompt_lower)
+
+    flagged_candidates: list[tuple[str, list[str]]] = []
+    for raw_line in body.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        for sent in _CLAIM_SENTENCE_SPLIT_RE.split(line):
+            s = sent.strip().lstrip("-*•0123456789. ")
+            if len(s) < 15:
+                continue
+            extracted: list[str] = []
+            for rx in (_MODEL_NAME_RE, _NUM_UNIT_RE):
+                for m in rx.finditer(s):
+                    tok = m.group(0).strip()
+                    if tok and tok not in extracted:
+                        extracted.append(tok)
+            if not extracted:
+                continue
+            missing_tokens: list[str] = []
+            for tok in extracted:
+                # Skip tokens explicitly given in the user prompt (e.g. "8GB")
+                if _token_present_in_corpus(tok, prompt_lower, prompt_compact):
+                    continue
+                if not _token_present_in_corpus(tok, corpus_lower, corpus_compact):
+                    missing_tokens.append(tok)
+            if missing_tokens:
+                flagged_candidates.append((s, missing_tokens))
+
+    if not flagged_candidates:
+        return (
+            RunnableCheckResult(
+                criterion="Body claims (numbers-with-units and model names) are grounded in fetched sources",
+                command="report-check:claim-grounding:report.md",
+                passed=True,
+                exit_code=0,
+                output_preview=f"All numbers-with-units and model names verified across {len(fetched_pages)} fetched source(s).",
+            ),
+            [],
+        )
+
+    # For flagged sentences ONLY, run a fast critic entailment call against matching source excerpts
+    final_flagged: list[str] = []
+    if router is not None:
+        batch = flagged_candidates[:8]
+        items_text: list[str] = []
+        for idx, (sent, toks) in enumerate(batch):
+            excerpts = _select_relevant_excerpts(sent, fetched_pages, max_excerpts=2)
+            ex_block = "\n  ".join(excerpts) if excerpts else "(no matching excerpt found in fetched sources)"
+            items_text.append(
+                f"[{idx}] Claim: {sent}\n"
+                f"  Flagged tokens not found verbatim: {toks}\n"
+                f"  Closest source excerpts:\n  {ex_block}"
+            )
+        messages = [
+            {
+                "role": "system",
+                "content": (
+                    "You are a strict fact-checking Critic. For each numbered claim, check whether the provided "
+                    "source excerpts genuinely support the specific numbers, units, and model names in the claim. "
+                    "Mark supported=false if a number, percentage, memory figure, or model name is invented or contradicts the excerpts. "
+                    "Return ONLY JSON matching ClaimEntailmentResult."
+                ),
+            },
+            {"role": "user", "content": "\n\n".join(items_text)},
+        ]
+        try:
+            verdict, resp = router.chat_structured("critic", messages, ClaimEntailmentResult, temperature=0.0)
+            router._emit_audit(
+                {
+                    "event": "claim_entailment_check",
+                    "model": resp.model,
+                    "flagged_input_count": len(batch),
+                    "latency_ms": resp.latency_ms,
+                }
+            )
+            by_idx = {item.index: item for item in verdict.results}
+            for idx, (sent, toks) in enumerate(batch):
+                item = by_idx.get(idx)
+                if item is not None and item.supported:
+                    continue
+                reason = f" ({item.reason})" if (item and item.reason) else ""
+                final_flagged.append(f"{sent} [ungrounded: {', '.join(toks)}]{reason}")
+            for sent, toks in flagged_candidates[8:]:
+                final_flagged.append(f"{sent} [ungrounded: {', '.join(toks)}]")
+        except Exception:
+            final_flagged = [f"{sent} [ungrounded: {', '.join(toks)}]" for sent, toks in flagged_candidates]
+    else:
+        final_flagged = [f"{sent} [ungrounded: {', '.join(toks)}]" for sent, toks in flagged_candidates]
+
+    if not final_flagged:
+        return (
+            RunnableCheckResult(
+                criterion="Body claims (numbers-with-units and model names) are grounded in fetched sources",
+                command="report-check:claim-grounding:report.md",
+                passed=True,
+                exit_code=0,
+                output_preview=f"Critic confirmed all {len(flagged_candidates)} flagged sentence(s) are entailed by fetched sources.",
+            ),
+            [],
+        )
+
+    summary_preview = "; ".join(final_flagged[:5])
+    return (
+        RunnableCheckResult(
+            criterion="Body claims (numbers-with-units and model names) are grounded in fetched sources",
+            command="report-check:claim-grounding:report.md",
+            passed=False,
+            exit_code=1,
+            output_preview=summary_preview[:800],
+            failure_reason=(
+                f"{len(final_flagged)} unsupported/ungrounded claim(s) detected (remove or replace with facts from notes.md): "
+                + " | ".join(final_flagged[:5])
+            ),
+        ),
+        final_flagged,
+    )
+
+
 def run_report_provenance_and_structure_checks(
     workspace_root: Path,
     task_prompt: str,
     audit_log_path: Path | None,
     *,
     verbatim_window_words: int = 15,
+    router: ModelRouter | None = None,
 ) -> list[RunnableCheckResult]:
     """Run deterministic structural, citation-provenance, and verbatim-copy checks for Markdown research reports."""
     if not task_prompt:
@@ -399,6 +635,11 @@ def run_report_provenance_and_structure_checks(
             )
         )
 
+        # 6. Claim-grounding check: numbers-with-units & model names verified against fetched pages (+ critic entailment on flagged)
+        grounding_res, _flagged = check_report_claim_grounding(text, fetched_pages, task_prompt, router=router)
+        grounding_res.command = f"report-check:claim-grounding:{rel_report}"
+        results.append(grounding_res)
+
     return results
 
 
@@ -486,9 +727,11 @@ def execute_runnable_checks(
             )
         )
 
-    # Append deterministic Markdown report structural, citation-provenance, and verbatim-copy checks when applicable
+    # Append deterministic Markdown report structural, citation-provenance, verbatim-copy, and claim-grounding checks
     audit_path = ctx.audit_logger.log_path if ctx.audit_logger is not None else None
-    report_checks = run_report_provenance_and_structure_checks(ctx.workspace_root, task_prompt, audit_path)
+    report_checks = run_report_provenance_and_structure_checks(
+        ctx.workspace_root, task_prompt, audit_path, router=ctx.router
+    )
     results.extend(report_checks)
     return results
 
@@ -688,6 +931,12 @@ class Verifier:
                 )
 
         critic_result.criteria_results = reconciled
+
+        # Populate flagged_claims from claim-grounding checks for report.md visibility
+        for cr in check_results:
+            if cr.command.startswith("report-check:claim-grounding:") and not cr.passed and cr.failure_reason:
+                if cr.failure_reason not in critic_result.flagged_claims:
+                    critic_result.flagged_claims.append(cr.failure_reason)
 
         # HARD GATE: Any failed OR unverified-invented runnable check cannot count toward done!
         failed_checks = [cr for cr in check_results if not cr.passed and not cr.unverified]

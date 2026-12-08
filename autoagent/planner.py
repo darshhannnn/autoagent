@@ -109,6 +109,8 @@ def criterion_matches(criterion: str, check_criterion: str, *, check_command: st
                 return True
             if "verbatim" in cmd_l and ("paraphras" in c1 or "copi" in c1 or "verbatim" in c1 or "own words" in c1):
                 return True
+            if "claim-grounding" in cmd_l and ("claim" in c1 or "ground" in c1 or "factual" in c1 or "hallucinat" in c1):
+                return True
             if "exists" in cmd_l and ("report.md" in c1 or "report" in c1 or "exist" in c1):
                 return True
         if "pytest" in cmd_l and ("pytest" in c1 or "test" in c1):
@@ -268,6 +270,7 @@ def validate_runnable_checks(plan: Plan, task_prompt: str = "") -> list[str]:
             "report-check:sources-count:report.md",
             "report-check:citation-provenance:report.md",
             "report-check:no-verbatim-copy:report.md",
+            "report-check:claim-grounding:report.md",
         ]
         if is_report_task
         else []

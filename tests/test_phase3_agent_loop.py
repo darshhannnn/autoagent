@@ -1623,3 +1623,59 @@ def test_framework_auto_generates_sources_section_and_enforces_min_fetched_count
     chks = {r.command: r for r in run_report_provenance_and_structure_checks(cfg.workspace_path, prompt, audit.log_path)}
     assert chks["report-check:sources-count:report.md"].passed is False
     assert "Fetch 2 more" in chks["report-check:sources-count:report.md"].failure_reason
+
+
+def test_claim_grounding_flags_hallucinated_numbers_and_models_and_runs_critic_only_on_flagged(tmp_path: Path):
+    """Numbers-with-units & model names absent from fetched pages trigger critic entailment and fail if unsupported."""
+    from autoagent.schemas import ClaimEntailmentItem, ClaimEntailmentResult
+    from autoagent.verifier import check_report_claim_grounding
+
+    cfg = make_config(tmp_path)
+    fetched_pages = [
+        (
+            "https://example.org/guide",
+            "On an 8GB card, Qwen 3.5 9B at Q4_K_M fits in 5.8 GB at 32k context. "
+            "Llama 3.1 8B at Q4_K_M uses about 4.9 GB.",
+        )
+    ]
+    prompt = "Research running LLMs on 8GB VRAM and write report.md."
+
+    # 1. All numbers & model names grounded in fetched page -> PASS with ZERO critic calls
+    router_zero = ScriptedRouter(cfg, {"critic": []})
+    grounded_report = (
+        "## Summary\n\n"
+        "On an 8GB GPU, Qwen 3.5 9B quantized to Q4_K_M uses 5.8 GB with a 32k context window. "
+        "Llama 3.1 8B at Q4_K_M requires roughly 4.9 GB.\n\n"
+        "## Sources\n- https://example.org/guide\n"
+    )
+    chk_ok, flagged_ok = check_report_claim_grounding(grounded_report, fetched_pages, prompt, router=router_zero)
+    assert chk_ok.passed is True
+    assert flagged_ok == []
+    assert sum(1 for r, _ in router_zero.calls if r == "critic") == 0
+
+    # 2. Invented GPT-3, Qwen 3.5 17B, and 90% -> flagged & rejected by critic entailment!
+    bad_report = (
+        "## Summary\n\n"
+        "Smaller models like GPT-3 run well on 8GB VRAM. "
+        "Qwen 3.5 17B uses sparse matrices to reduce memory by 90%.\n\n"
+        "## Sources\n- https://example.org/guide\n"
+    )
+    router_critic = ScriptedRouter(
+        cfg,
+        {
+            "critic": [
+                ClaimEntailmentResult(
+                    results=[
+                        ClaimEntailmentItem(index=0, supported=False, reason="GPT-3 is not mentioned in sources"),
+                        ClaimEntailmentItem(index=1, supported=False, reason="Qwen 3.5 17B and 90% are invented"),
+                    ]
+                )
+            ]
+        },
+    )
+    chk_bad, flagged_bad = check_report_claim_grounding(bad_report, fetched_pages, prompt, router=router_critic)
+    assert chk_bad.passed is False
+    assert sum(1 for r, _ in router_critic.calls if r == "critic") == 1
+    assert len(flagged_bad) == 2
+    assert "GPT-3" in flagged_bad[0]
+    assert "Qwen 3.5 17B" in flagged_bad[1] and "90%" in flagged_bad[1]

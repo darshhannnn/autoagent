@@ -100,12 +100,23 @@ class RunnableCheckResult(BaseModel):
     ungrounded_values: list[str] = Field(default_factory=list)
 
 
+class ClaimEntailmentItem(BaseModel):
+    index: int
+    supported: bool
+    reason: str = ""
+
+
+class ClaimEntailmentResult(BaseModel):
+    results: list[ClaimEntailmentItem] = Field(default_factory=list)
+
+
 class VerificationResult(BaseModel):
     passed: bool
     summary: str
     criteria_results: list[CriterionCheck] = Field(default_factory=list)
     check_results: list[RunnableCheckResult] = Field(default_factory=list)
     missing_or_failed: list[str] = Field(default_factory=list)
+    flagged_claims: list[str] = Field(default_factory=list)
     suggested_fix: str = ""
 
 
