@@ -1400,3 +1400,37 @@ def test_regression_guard_restores_best_snapshot_and_feeds_back_regressed_checks
     audit_path = cfg.data_path / "tasks" / "task_regression_guard" / "audit.jsonl"
     events = [json.loads(line) for line in audit_path.read_text(encoding="utf-8").splitlines() if line.strip()]
     assert any(e.get("event") == "regression_restored" for e in events)
+
+
+def test_regression_guard_rebaselines_when_check_set_changes_on_replan(tmp_path: Path):
+    """Changing the set of runnable_checks on replan (e.g. 4 checks -> 3 checks) re-baselines instead of falsely reverting."""
+    from autoagent.schemas import RunnableCheckResult
+    from autoagent.verifier import WorkspaceRegressionGuard
+
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    (ws / "a.py").write_text("v1\n", encoding="utf-8")
+    guard = WorkspaceRegressionGuard(ws, tmp_path / "snap")
+
+    # Plan 0 had 4 checks, 2 passing
+    res_plan0 = [
+        RunnableCheckResult(criterion="c1", command="dir a", passed=True),
+        RunnableCheckResult(criterion="c2", command="type README.md", passed=True),
+        RunnableCheckResult(criterion="c3", command="pytest", passed=False),
+        RunnableCheckResult(criterion="c4", command="python a.py", passed=False),
+    ]
+    regressed, _ = guard.evaluate(res_plan0, allow_revert=True)
+    assert not regressed
+    assert guard.best_score == (2, 0)
+
+    # Plan 1 drops 'dir a' (now 3 checks, 1 passing) after an edit -> must re-baseline, NOT revert a.py!
+    (ws / "a.py").write_text("v2_new_edit\n", encoding="utf-8")
+    res_plan1 = [
+        RunnableCheckResult(criterion="c2", command="type README.md", passed=True),
+        RunnableCheckResult(criterion="c3", command="pytest", passed=False),
+        RunnableCheckResult(criterion="c4", command="python a.py", passed=False),
+    ]
+    regressed2, _ = guard.evaluate(res_plan1, allow_revert=True)
+    assert not regressed2
+    assert (ws / "a.py").read_text(encoding="utf-8") == "v2_new_edit\n"
+    assert guard.best_score == (1, 0)

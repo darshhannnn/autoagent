@@ -207,6 +207,21 @@ def test_delegate_to_coder_write_syntax_retry_and_traversal_block(tmp_path: Path
     assert "pytest" in readme_text
     assert (ctx.workspace_root / "pkg" / "helper.py").read_text(encoding="utf-8").strip() == "def helper():\n    return 42"
 
+    # 4. Accidental ```python fence inside sentinel block for .py file is stripped (while .md keeps fences)
+    wrapped_py = (
+        "=== FILE: pkg/wrapped.py ===\n"
+        "```python\n"
+        "def ok():\n"
+        "    return 1\n"
+        "```\n"
+        "=== END FILE ===\n"
+    )
+    ctx.router = FakeRouter([wrapped_py])
+    res5 = reg.execute("delegate_to_coder", {"task_description": "Write wrapped.py", "target_files": ["pkg/wrapped.py"]}, ctx)
+    assert res5.success
+    assert "```" not in (ctx.workspace_root / "pkg" / "wrapped.py").read_text(encoding="utf-8")
+    assert "def ok():" in (ctx.workspace_root / "pkg" / "wrapped.py").read_text(encoding="utf-8")
+
 
 def test_mcp_client_real_stdio_server(tmp_path: Path):
     """Spawn a real minimal MCP stdio server using FastMCP and verify tool discovery and execution."""

@@ -83,6 +83,7 @@ _SENTINEL_BLOCK_RE = re.compile(
     r"(?:^|\n)[ \t]*===\s*FILE:\s*([^\n=]+?)\s*===[ \t]*\r?\n(.*?)(?:\r?\n)?[ \t]*===\s*END\s+FILE\s*===",
     re.DOTALL,
 )
+_OUTER_FENCE_RE = re.compile(r"^\s*```[a-zA-Z0-9_+-]*\r?\n(.*?)(?:\r?\n)?```\s*$", re.DOTALL)
 _LEGACY_FILE_BLOCK_RE = re.compile(
     r"(?:^|\n)\s*(?:###\s*)?(?:\*\*)?FILE:\s*`?([^\n`]+?)`?(?:\*\*)?\s*\n+```[a-zA-Z0-9_+-]*\n(.*?)```",
     re.DOTALL,
@@ -104,6 +105,11 @@ def parse_coder_files(text: str, default_target: str | None = None) -> list[tupl
     for raw_path, body in _SENTINEL_BLOCK_RE.findall(cleaned):
         p = raw_path.strip().strip("`'\"")
         if p:
+            # If the coder accidentally wrapped a non-Markdown file inside ```lang ... ``` inside sentinels, unwrap it
+            if not p.lower().endswith(".md"):
+                m_outer = _OUTER_FENCE_RE.match(body)
+                if m_outer:
+                    body = m_outer.group(1)
             results.append((p, body))
 
     # 2. Legacy fallback if model ignored sentinel format

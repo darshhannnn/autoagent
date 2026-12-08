@@ -191,6 +191,7 @@ class WorkspaceRegressionGuard:
         self.best_results: list[RunnableCheckResult] = []
         self.has_snapshot: bool = False
         self.regressions_detected: int = 0
+        self._check_signature: tuple[str, ...] | None = None
 
     def _save_snapshot(self) -> None:
         if self.snapshot_dir.exists():
@@ -239,6 +240,20 @@ class WorkspaceRegressionGuard:
         if not check_results:
             return False, ""
         cur_score = score_check_results(check_results)
+        sig = tuple(sorted(r.command.strip().lower() for r in check_results))
+
+        # If the plan's check set changed (e.g. after a replan), re-baseline instead of comparing apples to oranges
+        if self._check_signature is not None and sig != self._check_signature:
+            self._check_signature = sig
+            self.best_score = cur_score
+            self.best_results = list(check_results)
+            if cur_score > (0, 0):
+                self._save_snapshot()
+            else:
+                self.has_snapshot = False
+            return False, ""
+
+        self._check_signature = sig
 
         if cur_score > self.best_score:
             self.best_score = cur_score
