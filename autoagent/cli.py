@@ -83,6 +83,7 @@ def cmd_run(
     task: str = typer.Argument(..., help="Task description for the agent to complete."),
     config: Optional[Path] = typer.Option(None, "--config", "-c", help="Path to config.yaml"),
     max_steps: Optional[int] = typer.Option(None, "--max-steps", help="Override step budget for this task"),
+    max_time: Optional[float] = typer.Option(None, "--max-time", help="Override active time budget (seconds) for this task"),
     no_interactive: bool = typer.Option(False, "--no-interactive", help="Do not prompt interactively for approvals"),
     no_coder: bool = typer.Option(False, "--no-coder", help="Disable delegate_to_coder tool for this run"),
 ) -> None:
@@ -90,6 +91,8 @@ def cmd_run(
     cfg = _load_cfg(config)
     if max_steps is not None:
         cfg.budgets.max_steps = max_steps
+    if max_time is not None:
+        cfg.budgets.max_time_seconds = max_time
     if no_coder:
         cfg.tools.enable_delegate_to_coder = False
 

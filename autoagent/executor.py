@@ -117,7 +117,7 @@ class Executor:
         router: ModelRouter,
         registry: ToolRegistry,
         context_manager: Any | None = None,
-        max_turns_per_step: int = 10,
+        max_turns_per_step: int = 15,
         require_tool_call: bool = True,
         consecutive_failure_threshold: int = 2,
     ):
@@ -380,18 +380,22 @@ class Executor:
                         }
                     )
 
-                    if tool_res.success and plan.runnable_checks:
+                    if tool_res.success:
                         if tc.name in _MUTATING_TOOLS or bool(tool_res.files_changed):
                             should_run_auto_checks = True
                             mutated_in_turn = True
-                        elif tc.name == "run_shell" and _command_matches_any_check(
-                            str(tc.arguments.get("command", "")), plan.runnable_checks
+                        elif (
+                            plan.runnable_checks
+                            and tc.name == "run_shell"
+                            and _command_matches_any_check(
+                                str(tc.arguments.get("command", "")), plan.runnable_checks
+                            )
                         ):
                             should_run_auto_checks = True
 
-                # Check-driven completion: run all runnable checks automatically after any mutation
-                # or check-matching shell command; if every linked check passes, finish immediately!
-                if should_run_auto_checks and plan.runnable_checks:
+                # Check-driven completion: run all runnable checks (plus automatic report provenance checks)
+                # after any mutation or check-matching shell command; if every linked check passes, finish immediately!
+                if should_run_auto_checks:
                     auto_results = execute_runnable_checks(
                         plan.runnable_checks,
                         self.registry,
@@ -469,6 +473,23 @@ class Executor:
                                     ),
                                 }
                             )
+                        elif mutated_in_turn:
+                            # If report-check failures fired right after writing report.md, surface exact diffs immediately
+                            failed_report_chks = [
+                                r for r in auto_results if r.command.startswith("report-check:") and not r.passed
+                            ]
+                            if failed_report_chks:
+                                last_tool_failed = True
+                                details = "\n".join(f"- {r.criterion}: {r.failure_reason}" for r in failed_report_chks)
+                                messages.append(
+                                    {
+                                        "role": "user",
+                                        "content": (
+                                            "REPORT CHECKS FAILED — fix these issues in the report before finishing:\n"
+                                            + details
+                                        ),
+                                    }
+                                )
 
                 if fallback_directive:
                     messages.append({"role": "user", "content": fallback_directive})

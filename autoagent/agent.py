@@ -422,80 +422,92 @@ class AutonomousAgent:
                 if not replan_needed:
                     budget.check()
                     precomputed_checks = completed_checks_from_step
-                    if plan.runnable_checks and precomputed_checks is None:
-                        self._emit("running_checks", {"task_id": tid, "count": len(plan.runnable_checks)})
-                        precomputed_checks = execute_runnable_checks(
+                    if precomputed_checks is None:
+                        computed = execute_runnable_checks(
                             plan.runnable_checks,
                             self.registry,
                             ctx,
                             task_prompt=task_prompt,
                         )
-                        audit_logger.log(
-                            {
-                                "event": "runnable_checks_executed",
-                                "results": [c.model_dump() for c in precomputed_checks],
-                            }
-                        )
-                        self._emit(
-                            "checks_finished",
-                            {
-                                "task_id": tid,
-                                "passed": sum(1 for c in precomputed_checks if c.passed),
-                                "total": len(precomputed_checks),
-                                "failed": [c.command for c in precomputed_checks if not c.passed],
-                            },
-                        )
-
-                        # Build actual-vs-expected diff and fail/replan immediately if any check did not pass
-                        non_passing = [c for c in precomputed_checks if not c.passed]
-                        if non_passing:
-                            diff_lines: list[str] = []
-                            for chk_cfg, chk_res in zip(plan.runnable_checks, precomputed_checks):
-                                if chk_res.passed:
-                                    continue
-                                status_tag = "UNVERIFIED" if chk_res.unverified else "FAILED"
-                                diff_lines.append(
-                                    f"[{status_tag}] Command: `{chk_res.command}` (exit={chk_res.exit_code}, "
-                                    f"expected_exit={chk_cfg.expected_exit_code})\n"
-                                    f"  Expected output contains: {chk_cfg.expected_output_contains}\n"
-                                    f"  Actual output: {chk_res.output_preview[:300]!r}\n"
-                                    f"  Reason: {chk_res.failure_reason}"
-                                )
-                            draft_verif = VerificationResult(
-                                passed=False,
-                                summary=f"Early executable checks failed ({len(non_passing)}/{len(precomputed_checks)}).",
-                                missing_or_failed=[f"`{c.command}`: {c.failure_reason}" for c in non_passing],
-                                suggested_fix="Fix the implementation so actual output matches expected output:\n"
-                                + "\n".join(diff_lines),
+                        if computed:
+                            precomputed_checks = computed
+                            self._emit("running_checks", {"task_id": tid, "count": len(precomputed_checks)})
+                            audit_logger.log(
+                                {
+                                    "event": "runnable_checks_executed",
+                                    "results": [c.model_dump() for c in precomputed_checks],
+                                }
                             )
-                            verification = verifier._reconcile_verdict(plan, draft_verif, precomputed_checks)
-                            audit_logger.log({"event": "verification", "result": verification.model_dump()})
-                            self._emit("verified", {"task_id": tid, "result": verification.model_dump()})
-
-                            # No-progress detector: stop early if two consecutive attempts fail identically
-                            cur_sig = tuple(
-                                sorted((c.command.strip().lower(), c.failure_reason.strip()) for c in non_passing)
+                            self._emit(
+                                "checks_finished",
+                                {
+                                    "task_id": tid,
+                                    "passed": sum(1 for c in precomputed_checks if c.passed),
+                                    "total": len(precomputed_checks),
+                                    "failed": [c.command for c in precomputed_checks if not c.passed],
+                                },
                             )
-                            if prev_failed_check_sig is not None and cur_sig == prev_failed_check_sig:
-                                detail = "; ".join(f"`{cmd}`: {err}" for cmd, err in cur_sig)
-                                final_status = TaskStatus.FAILED
-                                final_error = (
-                                    f"no progress: identical failing checks repeated across 2 consecutive attempts "
-                                    f"({detail})"
-                                )
-                                audit_logger.log(
-                                    {
-                                        "event": "no_progress_detected",
-                                        "failing_checks": [list(pair) for pair in cur_sig],
-                                        "replan_count": budget.replan_count,
-                                    }
-                                )
-                                self._emit("no_progress", {"task_id": tid, "error": final_error})
-                                break
-                            prev_failed_check_sig = cur_sig
 
-                            replan_needed = True
-                            replan_reason = "Early runnable checks failed (actual vs expected):\n" + "\n".join(diff_lines)
+                            # Build actual-vs-expected diff and fail/replan immediately if any check did not pass
+                            non_passing = [c for c in precomputed_checks if not c.passed]
+                            if non_passing:
+                                diff_lines: list[str] = []
+                                for idx, chk_res in enumerate(precomputed_checks):
+                                    if chk_res.passed:
+                                        continue
+                                    status_tag = "UNVERIFIED" if chk_res.unverified else "FAILED"
+                                    if idx < len(plan.runnable_checks):
+                                        chk_cfg = plan.runnable_checks[idx]
+                                        diff_lines.append(
+                                            f"[{status_tag}] Command: `{chk_res.command}` (exit={chk_res.exit_code}, "
+                                            f"expected_exit={chk_cfg.expected_exit_code})\n"
+                                            f"  Expected output contains: {chk_cfg.expected_output_contains}\n"
+                                            f"  Actual output: {chk_res.output_preview[:300]!r}\n"
+                                            f"  Reason: {chk_res.failure_reason}"
+                                        )
+                                    else:
+                                        diff_lines.append(
+                                            f"[{status_tag}] Check: `{chk_res.command}` ({chk_res.criterion})\n"
+                                            f"  Details: {chk_res.output_preview[:300]}\n"
+                                            f"  Reason: {chk_res.failure_reason}"
+                                        )
+                                draft_verif = VerificationResult(
+                                    passed=False,
+                                    summary=f"Early executable checks failed ({len(non_passing)}/{len(precomputed_checks)}).",
+                                    missing_or_failed=[f"`{c.command}`: {c.failure_reason}" for c in non_passing],
+                                    suggested_fix="Fix the implementation so actual output matches expected output:\n"
+                                    + "\n".join(diff_lines),
+                                )
+                                verification = verifier._reconcile_verdict(plan, draft_verif, precomputed_checks)
+                                audit_logger.log({"event": "verification", "result": verification.model_dump()})
+                                self._emit("verified", {"task_id": tid, "result": verification.model_dump()})
+
+                                # No-progress detector: stop early if two consecutive attempts fail identically
+                                cur_sig = tuple(
+                                    sorted((c.command.strip().lower(), c.failure_reason.strip()) for c in non_passing)
+                                )
+                                if prev_failed_check_sig is not None and cur_sig == prev_failed_check_sig:
+                                    detail = "; ".join(f"`{cmd}`: {err}" for cmd, err in cur_sig)
+                                    final_status = TaskStatus.FAILED
+                                    final_error = (
+                                        f"no progress: identical failing checks repeated across 2 consecutive attempts "
+                                        f"({detail})"
+                                    )
+                                    audit_logger.log(
+                                        {
+                                            "event": "no_progress_detected",
+                                            "failing_checks": [list(pair) for pair in cur_sig],
+                                            "replan_count": budget.replan_count,
+                                        }
+                                    )
+                                    self._emit("no_progress", {"task_id": tid, "error": final_error})
+                                    break
+                                prev_failed_check_sig = cur_sig
+
+                                replan_needed = True
+                                replan_reason = "Early runnable checks failed (actual vs expected):\n" + "\n".join(
+                                    diff_lines
+                                )
 
                     if not replan_needed:
                         self._emit("verifying", {"task_id": tid})

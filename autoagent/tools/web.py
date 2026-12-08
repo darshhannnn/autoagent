@@ -29,27 +29,30 @@ def web_search(query: str, max_results: int = 5) -> ToolResult:
         return ToolResult(tool_name="web_search", success=True, output="No search results found.")
 
     lines: list[str] = []
+    urls: list[str] = []
     for idx, item in enumerate(results, start=1):
         title = item.get("title") or "(no title)"
-        href = item.get("href") or item.get("url") or ""
+        href = (item.get("href") or item.get("url") or "").strip()
         body = item.get("body") or item.get("snippet") or ""
+        if href:
+            urls.append(href)
         lines.append(f"{idx}. {title}\n   URL: {href}\n   {body}")
 
     return ToolResult(
         tool_name="web_search",
         success=True,
         output="\n\n".join(lines),
-        metadata={"count": len(results)},
+        metadata={"count": len(results), "urls": urls},
     )
 
 
 @tool
-def fetch_url(url: str, max_chars: int = 12000) -> ToolResult:
+def fetch_url(url: str, max_chars: int = 4000) -> ToolResult:
     """Fetch a URL over HTTP(S) and extract readable text using trafilatura (or raw text for JSON/plain text).
 
     Args:
         url: The HTTP or HTTPS URL to fetch.
-        max_chars: Maximum characters to return (default 12000).
+        max_chars: Maximum characters to return to the model (default 4000).
     """
     if not url.startswith(("http://", "https://")):
         return ToolResult(tool_name="fetch_url", success=False, error="URL must start with http:// or https://")
@@ -74,7 +77,8 @@ def fetch_url(url: str, max_chars: int = 12000) -> ToolResult:
         except Exception:
             extracted = None
 
-    text = (extracted or raw_text).strip()
+    full_text = (extracted or raw_text).strip()
+    text = full_text
     if len(text) > max_chars:
         text = text[:max_chars] + f"\n... [truncated {len(text) - max_chars} chars]"
 
@@ -82,5 +86,11 @@ def fetch_url(url: str, max_chars: int = 12000) -> ToolResult:
         tool_name="fetch_url",
         success=True,
         output=text,
-        metadata={"status_code": resp.status_code, "final_url": str(resp.url), "content_type": content_type},
+        metadata={
+            "status_code": resp.status_code,
+            "requested_url": url,
+            "final_url": str(resp.url),
+            "content_type": content_type,
+            "full_text": full_text[:30000],
+        },
     )

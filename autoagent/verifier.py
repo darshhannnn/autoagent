@@ -81,6 +81,314 @@ def _criterion_matches(criterion: str, check_criterion: str, *, check_command: s
     return criterion_matches(criterion, check_criterion, check_command=check_command)
 
 
+_URL_RE = re.compile(r"https?://[^\s<>\"'\)\]]+", re.IGNORECASE)
+_REPORT_MD_PROMPT_RE = re.compile(r"(?i)\b([a-zA-Z0-9_/-]*report\.md)\b")
+_QUOTED_HEADING_RE = re.compile(r'["`\'“](##\s+[^"`\'”\n]+)["`\'”]')
+_WORD_RANGE_RE = re.compile(r"(?i)between\s+(\d+)\s+and\s+(\d+)\s+words")
+_MIN_SOURCES_RE = re.compile(r"(?i)at\s+least\s+(\d+)\s+distinct\s+(?:source|url)")
+_MUST_BE_FETCHED_RE = re.compile(r"(?i)(?:actually\s+fetched|did\s+not\s+fetch|fetched\s+with\s+fetch_url)")
+
+
+def _normalize_url(url: str) -> str:
+    """Normalize a URL for provenance matching (strip trailing punctuation/fragment/slash, lowercase host)."""
+    cleaned = url.strip().rstrip(".,;:!?)]>'\"")
+    cleaned = cleaned.split("#", 1)[0]
+    cleaned = cleaned.rstrip("/")
+    m = re.match(r"^(https?://[^/]+)(.*)$", cleaned, re.IGNORECASE)
+    if m:
+        return m.group(1).lower() + m.group(2)
+    return cleaned.lower()
+
+
+def _extract_urls(text: str) -> list[str]:
+    """Extract raw http(s) URLs from text with trailing markdown/sentence punctuation stripped."""
+    out: list[str] = []
+    for raw in _URL_RE.findall(text):
+        cleaned = raw.rstrip(".,;:!?)]>'\"")
+        if cleaned:
+            out.append(cleaned)
+    return out
+
+
+def _load_audit_web_provenance(
+    audit_log_path: Path | None,
+) -> tuple[set[str], set[str], list[tuple[str, str]]]:
+    """Read audit.jsonl and return (all_seen_urls_norm, fetched_urls_norm, [(url, page_text)])."""
+    seen_norm: set[str] = set()
+    fetched_norm: set[str] = set()
+    fetched_pages: list[tuple[str, str]] = []
+    if audit_log_path is None or not audit_log_path.exists():
+        return seen_norm, fetched_norm, fetched_pages
+
+    for line in audit_log_path.read_text(encoding="utf-8", errors="replace").splitlines():
+        if not line.strip():
+            continue
+        try:
+            ev = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if ev.get("event") != "tool_call" or not ev.get("success"):
+            continue
+        tool_name = ev.get("tool")
+        if tool_name == "web_search":
+            for u in ev.get("urls") or []:
+                if isinstance(u, str) and u.strip():
+                    seen_norm.add(_normalize_url(u))
+            for u in _extract_urls(str(ev.get("output_preview") or "")):
+                seen_norm.add(_normalize_url(u))
+        elif tool_name == "fetch_url":
+            candidates = [
+                ev.get("requested_url"),
+                ev.get("final_url"),
+                (ev.get("arguments") or {}).get("url") if isinstance(ev.get("arguments"), dict) else None,
+            ]
+            primary_url = ""
+            for u in candidates:
+                if isinstance(u, str) and u.strip():
+                    norm = _normalize_url(u)
+                    seen_norm.add(norm)
+                    fetched_norm.add(norm)
+                    if not primary_url:
+                        primary_url = u.strip()
+            page_text = ""
+            ftp = ev.get("fetched_text_path")
+            if isinstance(ftp, str) and ftp:
+                p = Path(ftp)
+                if p.exists() and p.is_file():
+                    page_text = p.read_text(encoding="utf-8", errors="replace")
+            if not page_text:
+                page_text = str(ev.get("output_preview") or "")
+            if page_text:
+                fetched_pages.append((primary_url or "(fetched page)", page_text))
+    return seen_norm, fetched_norm, fetched_pages
+
+
+def _find_verbatim_overlap(
+    report_text: str,
+    fetched_pages: list[tuple[str, str]],
+    *,
+    min_words: int = 15,
+) -> tuple[str, str] | None:
+    """Return (copied_phrase, source_url) if report_text shares >= min_words consecutive words with any fetched page."""
+    if not fetched_pages:
+        return None
+    # Strip URLs and markdown heading lines from report prose before comparing
+    prose_lines = [
+        _URL_RE.sub(" ", line)
+        for line in report_text.splitlines()
+        if not line.lstrip().startswith("#")
+    ]
+    report_words = re.findall(r"[a-z0-9]+", "\n".join(prose_lines).lower())
+    if len(report_words) < min_words:
+        return None
+
+    # Build n-gram index per fetched page
+    for src_url, page_text in fetched_pages:
+        page_words = re.findall(r"[a-z0-9]+", _URL_RE.sub(" ", page_text).lower())
+        if len(page_words) < min_words:
+            continue
+        page_ngrams: set[tuple[str, ...]] = {
+            tuple(page_words[i : i + min_words]) for i in range(len(page_words) - min_words + 1)
+        }
+        for i in range(len(report_words) - min_words + 1):
+            gram = tuple(report_words[i : i + min_words])
+            if gram in page_ngrams:
+                return (" ".join(gram), src_url)
+    return None
+
+
+def _extract_sources_section(report_text: str) -> str:
+    """Extract the text under the `## Sources` heading (or whole report if absent)."""
+    m = re.search(r"(?im)^##\s+sources\s*$", report_text)
+    if not m:
+        return ""
+    rest = report_text[m.end() :]
+    next_h = re.search(r"(?m)^##\s+", rest)
+    return rest[: next_h.start()] if next_h else rest
+
+
+def run_report_provenance_and_structure_checks(
+    workspace_root: Path,
+    task_prompt: str,
+    audit_log_path: Path | None,
+    *,
+    verbatim_window_words: int = 15,
+) -> list[RunnableCheckResult]:
+    """Run deterministic structural, citation-provenance, and verbatim-copy checks for Markdown research reports."""
+    if not task_prompt:
+        return []
+    m_report = _REPORT_MD_PROMPT_RE.search(task_prompt)
+    if not m_report:
+        return []
+
+    rel_report = m_report.group(1).replace("\\", "/")
+    report_path = (workspace_root / rel_report).resolve()
+    results: list[RunnableCheckResult] = []
+
+    if not report_path.exists() or not report_path.is_file():
+        results.append(
+            RunnableCheckResult(
+                criterion=f"{rel_report} exists and is non-empty",
+                command=f"report-check:exists:{rel_report}",
+                passed=False,
+                exit_code=1,
+                failure_reason=f"{rel_report} does not exist yet",
+            )
+        )
+        return results
+
+    text = report_path.read_text(encoding="utf-8", errors="replace")
+    stripped = text.strip()
+    fence_count = sum(1 for line in text.splitlines() if line.lstrip().startswith("```"))
+    if not stripped:
+        results.append(
+            RunnableCheckResult(
+                criterion=f"{rel_report} exists and is non-empty",
+                command=f"report-check:exists:{rel_report}",
+                passed=False,
+                exit_code=1,
+                failure_reason=f"{rel_report} exists but is empty",
+            )
+        )
+        return results
+    if fence_count % 2 != 0:
+        results.append(
+            RunnableCheckResult(
+                criterion=f"{rel_report} exists and is non-empty",
+                command=f"report-check:exists:{rel_report}",
+                passed=False,
+                exit_code=1,
+                failure_reason=f"Unbalanced markdown code fences in {rel_report} (``` count={fence_count})",
+            )
+        )
+    else:
+        results.append(
+            RunnableCheckResult(
+                criterion=f"{rel_report} exists and is non-empty",
+                command=f"report-check:exists:{rel_report}",
+                passed=True,
+                exit_code=0,
+                output_preview=f"{rel_report}: {len(text)} chars, {len(text.split())} words",
+            )
+        )
+
+    # 1. Exact headings check (derived verbatim from quoted "## ..." headings in prompt)
+    required_headings = [h.strip() for h in _QUOTED_HEADING_RE.findall(task_prompt)]
+    if required_headings:
+        present_lines = {line.strip() for line in text.splitlines()}
+        missing = [h for h in required_headings if h not in present_lines]
+        results.append(
+            RunnableCheckResult(
+                criterion="All required exact headings are present",
+                command=f"report-check:headings:{rel_report}",
+                passed=len(missing) == 0,
+                exit_code=0 if not missing else 1,
+                output_preview=f"Required headings ({len(required_headings)}): {required_headings}",
+                failure_reason=f"Missing exact heading(s): {missing}" if missing else "",
+            )
+        )
+
+    # 2. Word count range check (derived from "between X and Y words" in prompt)
+    m_words = _WORD_RANGE_RE.search(task_prompt)
+    if m_words:
+        min_w, max_w = int(m_words.group(1)), int(m_words.group(2))
+        wc = len(text.split())
+        in_range = min_w <= wc <= max_w
+        results.append(
+            RunnableCheckResult(
+                criterion=f"Word count is between {min_w} and {max_w} words",
+                command=f"report-check:word-count:{rel_report}",
+                passed=in_range,
+                exit_code=0 if in_range else 1,
+                output_preview=f"word_count={wc} (required {min_w}..{max_w})",
+                failure_reason="" if in_range else f"Word count is {wc}, expected between {min_w} and {max_w} words",
+            )
+        )
+
+    # 3. Minimum distinct source URLs under ## Sources
+    all_report_urls = _extract_urls(text)
+    m_src = _MIN_SOURCES_RE.search(task_prompt)
+    if m_src:
+        min_sources = int(m_src.group(1))
+        sources_section = _extract_sources_section(text)
+        source_urls = _extract_urls(sources_section) if sources_section else []
+        distinct_source_urls = list(dict.fromkeys(_normalize_url(u) for u in source_urls))
+        enough = len(distinct_source_urls) >= min_sources
+        results.append(
+            RunnableCheckResult(
+                criterion=f"At least {min_sources} distinct source URLs listed under ## Sources",
+                command=f"report-check:sources-count:{rel_report}",
+                passed=enough,
+                exit_code=0 if enough else 1,
+                output_preview=f"distinct_sources={len(distinct_source_urls)} (required >= {min_sources})",
+                failure_reason=(
+                    ""
+                    if enough
+                    else f"Found only {len(distinct_source_urls)} distinct URL(s) under ## Sources; need at least {min_sources}"
+                ),
+            )
+        )
+
+    # 4. Citation-provenance check: every http(s) URL in report.md must appear in audit.jsonl
+    needs_provenance = bool(all_report_urls) or any(
+        kw in task_prompt.lower() for kw in ("web_search", "fetch_url", "## sources", "source url")
+    )
+    if needs_provenance:
+        seen_norm, fetched_norm, fetched_pages = _load_audit_web_provenance(audit_log_path)
+        unlogged: list[str] = []
+        unfetched: list[str] = []
+        must_be_fetched = bool(_MUST_BE_FETCHED_RE.search(task_prompt))
+        for raw_u in all_report_urls:
+            norm = _normalize_url(raw_u)
+            if norm not in seen_norm:
+                if raw_u not in unlogged:
+                    unlogged.append(raw_u)
+            elif must_be_fetched and norm not in fetched_norm:
+                if raw_u not in unfetched:
+                    unfetched.append(raw_u)
+
+        prov_failures: list[str] = []
+        if not all_report_urls:
+            prov_failures.append(f"No http(s) URLs found in {rel_report}")
+        if unlogged:
+            prov_failures.append(
+                f"Fabricated/unlogged URL(s) not returned by web_search or fetched by fetch_url: {unlogged}"
+            )
+        if unfetched:
+            prov_failures.append(
+                f"Cited URL(s) were never fetched via fetch_url (must fetch every cited URL): {unfetched}"
+            )
+        results.append(
+            RunnableCheckResult(
+                criterion="Every cited URL appears in the task audit log (provenance verified)",
+                command=f"report-check:citation-provenance:{rel_report}",
+                passed=len(prov_failures) == 0,
+                exit_code=0 if not prov_failures else 1,
+                output_preview=f"checked={len(all_report_urls)} urls, audit_logged={len(seen_norm)}, fetched={len(fetched_norm)}",
+                failure_reason="; ".join(prov_failures),
+            )
+        )
+
+        # 5. Verbatim-copy check: no 15+ word exact overlap with fetched pages
+        overlap = _find_verbatim_overlap(text, fetched_pages, min_words=verbatim_window_words)
+        results.append(
+            RunnableCheckResult(
+                criterion=f"No sentence-length verbatim copies ({verbatim_window_words}+ words) from fetched pages",
+                command=f"report-check:no-verbatim-copy:{rel_report}",
+                passed=overlap is None,
+                exit_code=0 if overlap is None else 1,
+                output_preview=f"checked against {len(fetched_pages)} fetched page(s) (window={verbatim_window_words} words)",
+                failure_reason=(
+                    ""
+                    if overlap is None
+                    else f"Verbatim {verbatim_window_words}+ word copy from {overlap[1]}: {overlap[0]!r}"
+                ),
+            )
+        )
+
+    return results
+
+
 def execute_runnable_checks(
     checks: list[RunnableCheck],
     registry: ToolRegistry | None,
@@ -89,7 +397,9 @@ def execute_runnable_checks(
     task_prompt: str = "",
 ) -> list[RunnableCheckResult]:
     """Execute planned runnable checks through the sandboxed run_shell tool."""
-    if not checks or registry is None or ctx is None:
+    if registry is None or ctx is None:
+        return []
+    if not checks and not _REPORT_MD_PROMPT_RE.search(task_prompt or ""):
         return []
 
     results: list[RunnableCheckResult] = []
@@ -162,6 +472,11 @@ def execute_runnable_checks(
                 ungrounded_values=ungrounded,
             )
         )
+
+    # Append deterministic Markdown report structural, citation-provenance, and verbatim-copy checks when applicable
+    audit_path = ctx.audit_logger.log_path if ctx.audit_logger is not None else None
+    report_checks = run_report_provenance_and_structure_checks(ctx.workspace_root, task_prompt, audit_path)
+    results.extend(report_checks)
     return results
 
 

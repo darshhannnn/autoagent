@@ -374,17 +374,32 @@ class ToolRegistry:
                 result.files_changed.append(f)
 
         if ctx.audit_logger:
-            ctx.audit_logger.log(
-                {
-                    "event": "tool_call",
-                    "tool": name,
-                    "arguments": arguments,
-                    "success": result.success,
-                    "output_preview": result.output[:500],
-                    "error": result.error,
-                    "files_changed": result.files_changed,
-                }
-            )
+            audit_entry: dict[str, Any] = {
+                "event": "tool_call",
+                "tool": name,
+                "arguments": arguments,
+                "success": result.success,
+                "output_preview": result.output[:500],
+                "error": result.error,
+                "files_changed": result.files_changed,
+            }
+            if result.metadata:
+                if "urls" in result.metadata:
+                    audit_entry["urls"] = result.metadata["urls"]
+                if "requested_url" in result.metadata:
+                    audit_entry["requested_url"] = result.metadata["requested_url"]
+                if "final_url" in result.metadata:
+                    audit_entry["final_url"] = result.metadata["final_url"]
+                if name == "fetch_url" and result.success:
+                    full_text = str(result.metadata.get("full_text") or result.output or "")
+                    if full_text:
+                        pages_dir = ctx.audit_logger.log_path.parent / "fetched_pages"
+                        pages_dir.mkdir(parents=True, exist_ok=True)
+                        existing = list(pages_dir.glob("fetch_*.txt"))
+                        page_path = pages_dir / f"fetch_{len(existing) + 1:03d}.txt"
+                        page_path.write_text(full_text, encoding="utf-8")
+                        audit_entry["fetched_text_path"] = str(page_path)
+            ctx.audit_logger.log(audit_entry)
         return result
 
 

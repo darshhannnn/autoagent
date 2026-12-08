@@ -69,7 +69,7 @@ _CLI_TASK_RE = re.compile(r"(?i)\b(cli|entry\s*point|command[- ]line)\b")
 _README_TASK_RE = re.compile(r"(?i)\breadme(?:\.md)?\b")
 _MIN_TESTS_TASK_RE = re.compile(r"(?i)(?:pytest|tests?).*?at\s+least\s+(\d+)|at\s+least\s+(\d+)\s+(?:test|case)")
 _PYTEST_FILE_ARG_RE = re.compile(r"(?i)\bpytest\b[^\n]*?\b([a-zA-Z0-9_./\\-]+\.py)\b")
-_README_FILE_CHECK_RE = re.compile(r"(?i)^(?:type|dir)\s+.*readme(?:\.md)?\b")
+_README_FILE_CHECK_RE = re.compile(r"(?i)^(?:type|dir)\s+.*(?:readme|report)(?:\.md)?\b")
 _FILENAME_AS_CONTENT_RE = re.compile(r"(?i)^(?:readme(?:\.md)?|[a-z0-9_.-]+\.(?:md|txt|py|json|yaml))$")
 _STRUCTURAL_EXPECTED_RE = re.compile(
     r"(?i)^(\d+\s+passed|passed|collected|ok|usage:|#|wordstats)$"
@@ -94,8 +94,21 @@ def criterion_matches(criterion: str, check_criterion: str, *, check_command: st
                 return True
     if check_command:
         cmd_l = check_command.strip().lower()
-        if is_structural_file_check(check_command) and "readme" in c1:
+        if is_structural_file_check(check_command) and ("readme" in c1 or "report.md" in c1 or "report" in c1):
             return True
+        if cmd_l.startswith("report-check:"):
+            if "headings" in cmd_l and ("heading" in c1 or "section" in c1 or "## " in c1):
+                return True
+            if "word-count" in cmd_l and ("word" in c1 or "length" in c1 or "400" in c1 or "900" in c1):
+                return True
+            if "sources" in cmd_l and ("source" in c1 or "url" in c1 or "citation" in c1 or "5 " in c1):
+                return True
+            if "provenance" in cmd_l and ("source" in c1 or "url" in c1 or "fetch" in c1 or "citation" in c1):
+                return True
+            if "verbatim" in cmd_l and ("paraphras" in c1 or "copi" in c1 or "verbatim" in c1 or "own words" in c1):
+                return True
+            if "exists" in cmd_l and ("report.md" in c1 or "report" in c1 or "exist" in c1):
+                return True
         if "pytest" in cmd_l and ("pytest" in c1 or "test" in c1):
             return True
         if ("python -m" in cmd_l or cmd_l.startswith("python ")) and "pytest" not in cmd_l:
@@ -243,9 +256,25 @@ def validate_runnable_checks(plan: Plan, task_prompt: str = "") -> list[str]:
             )
 
     # Enforce linking: when runnable_checks are present, every success_criterion must link to >= 1 check
+    # (for Markdown report tasks, automatic report-check:* checks also satisfy structural/provenance criteria)
+    is_report_task = bool(re.search(r"(?i)\b[a-zA-Z0-9_/-]*report\.md\b", task_prompt or ""))
+    auto_report_cmds = (
+        [
+            "report-check:exists:report.md",
+            "report-check:headings:report.md",
+            "report-check:word-count:report.md",
+            "report-check:sources-count:report.md",
+            "report-check:citation-provenance:report.md",
+            "report-check:no-verbatim-copy:report.md",
+        ]
+        if is_report_task
+        else []
+    )
     if plan.runnable_checks:
         for crit in plan.success_criteria:
-            if not any(criterion_matches(crit, chk.criterion) for chk in plan.runnable_checks):
+            linked_planned = any(criterion_matches(crit, chk.criterion) for chk in plan.runnable_checks)
+            linked_auto = any(criterion_matches(crit, "", check_command=rcmd) for rcmd in auto_report_cmds)
+            if not linked_planned and not linked_auto:
                 issues.append(
                     f"Success criterion {crit!r} is not linked to any runnable_check. "
                     "Add a runnable_check whose `criterion` matches it (or consolidate redundant criteria)."

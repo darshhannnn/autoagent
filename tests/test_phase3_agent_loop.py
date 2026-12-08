@@ -1471,3 +1471,98 @@ def test_planner_rejects_tool_names_and_non_shell_commands_in_runnable_checks(tm
     assert len(router.calls) == 2
     assert "list_dir" in router.calls[1][1][-1]["content"]
     assert plan.runnable_checks[0].command == "dir"
+
+
+def test_report_citation_provenance_verbatim_and_structure_checks(tmp_path: Path):
+    """Verify report.md structural checks, audit-log citation provenance, and 15+ word verbatim copy detection."""
+    from autoagent.safety import AuditLogger
+    from autoagent.verifier import run_report_provenance_and_structure_checks
+
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    task_dir = tmp_path / "data" / "tasks" / "t_research"
+    audit = AuditLogger(task_dir / "audit.jsonl", task_id="t_research")
+
+    prompt = (
+        'Research how to run LLMs locally on a GPU with 8GB VRAM and write a report to report.md. '
+        'Requirements: use web_search and fetch_url to gather information from at least 5 distinct sources; '
+        'report.md must have these exact headings: "## Summary", "## Quantization Tradeoffs", '
+        '"## Model Size Guidance for 8GB VRAM", "## Sources". '
+        'Under Sources, list at least 5 distinct source URLs that you actually fetched, each with a one-line description. '
+        'Every factual claim in the body must be paraphrased in your own words (no copied sentences). '
+        'Keep the report between 400 and 900 words. Do not include any URL you did not fetch.'
+    )
+
+    urls = [f"https://example.org/guide-{i}" for i in range(1, 6)]
+    audit.log({"event": "tool_call", "tool": "web_search", "success": True, "urls": urls + ["https://example.org/unfetched"]})
+
+    pages_dir = task_dir / "fetched_pages"
+    pages_dir.mkdir(parents=True, exist_ok=True)
+    copied_sentence = (
+        "quantizing transformer weights from sixteen bit floating point down to four bit integers dramatically reduces "
+        "video memory pressure on consumer graphics hardware"
+    )
+    for idx, u in enumerate(urls, start=1):
+        p = pages_dir / f"fetch_{idx:03d}.txt"
+        body = f"Article {idx}. {copied_sentence}." if idx == 1 else f"Distinct source notes number {idx} about GPU memory."
+        p.write_text(body, encoding="utf-8")
+        audit.log(
+            {
+                "event": "tool_call",
+                "tool": "fetch_url",
+                "success": True,
+                "requested_url": u,
+                "final_url": u,
+                "fetched_text_path": str(p),
+            }
+        )
+
+    def build_report(extra_body: str = "", source_urls: list[str] | None = None, filler_reps: int = 45) -> str:
+        srcs = source_urls if source_urls is not None else urls
+        filler = " ".join(f"local gpu inference tuning detail token{i}" for i in range(filler_reps))
+        src_lines = "\n".join(f"- {u} - Concise summary of source." for u in srcs)
+        return (
+            "## Summary\n\n"
+            f"Running language models on eight gigabyte cards requires careful memory budgeting. {filler}\n\n"
+            "## Quantization Tradeoffs\n\n"
+            f"Lower bit widths save memory while slightly affecting accuracy. {extra_body} {filler}\n\n"
+            "## Model Size Guidance for 8GB VRAM\n\n"
+            f"Seven and eight billion parameter models fit comfortably at four bit quantization. {filler}\n\n"
+            "## Sources\n\n"
+            f"{src_lines}\n"
+        )
+
+    # 1. Valid paraphrased report with 5 fetched URLs, exact headings, 400-900 words -> ALL PASS
+    (ws / "report.md").write_text(build_report(), encoding="utf-8")
+    res_ok = run_report_provenance_and_structure_checks(ws, prompt, audit.log_path)
+    assert res_ok and all(r.passed for r in res_ok), [(r.command, r.failure_reason) for r in res_ok if not r.passed]
+
+    # 2. Fabricated URL not in audit log -> FAILS provenance check and lists the URL
+    fake_url = "https://fabricated.invalid/never-fetched"
+    (ws / "report.md").write_text(build_report(source_urls=urls[:4] + [fake_url]), encoding="utf-8")
+    res_fake = {r.command: r for r in run_report_provenance_and_structure_checks(ws, prompt, audit.log_path)}
+    prov = res_fake["report-check:citation-provenance:report.md"]
+    assert prov.passed is False
+    assert fake_url in prov.failure_reason
+
+    # 3. URL seen in web_search but NOT fetched via fetch_url -> FAILS provenance check
+    unfetched_url = "https://example.org/unfetched"
+    (ws / "report.md").write_text(build_report(source_urls=urls[:4] + [unfetched_url]), encoding="utf-8")
+    res_unfetched = {r.command: r for r in run_report_provenance_and_structure_checks(ws, prompt, audit.log_path)}
+    prov2 = res_unfetched["report-check:citation-provenance:report.md"]
+    assert prov2.passed is False
+    assert unfetched_url in prov2.failure_reason
+
+    # 4. 15+ word verbatim copy from fetched page -> FAILS verbatim check
+    (ws / "report.md").write_text(build_report(extra_body=copied_sentence), encoding="utf-8")
+    res_copy = {r.command: r for r in run_report_provenance_and_structure_checks(ws, prompt, audit.log_path)}
+    verb = res_copy["report-check:no-verbatim-copy:report.md"]
+    assert verb.passed is False
+    assert "quantizing transformer weights" in verb.failure_reason
+
+    # 5. Too short (<400 words) & missing heading -> FAILS word-count and headings checks
+    (ws / "report.md").write_text("## Summary\nShort.\n\n## Sources\n- " + urls[0] + "\n", encoding="utf-8")
+    res_short = {r.command: r for r in run_report_provenance_and_structure_checks(ws, prompt, audit.log_path)}
+    assert res_short["report-check:headings:report.md"].passed is False
+    assert res_short["report-check:word-count:report.md"].passed is False
+    assert res_short["report-check:sources-count:report.md"].passed is False
