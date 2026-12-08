@@ -203,14 +203,22 @@ def validate_runnable_checks(plan: Plan, task_prompt: str = "") -> list[str]:
         structural_file = is_structural_file_check(cmd)
 
         if structural_file:
-            # Structural README/file checks: NEVER require the filename itself as content inside the file!
+            # Structural README/report file checks: NEVER require filename as content, AND still validate grounded values!
             bad_filename_expect = [s for s in non_empty_expected if _FILENAME_AS_CONTENT_RE.match(s)]
             if bad_filename_expect:
                 issues.append(
                     f"Check #{idx} (`{cmd}`) requires filename {bad_filename_expect!r} as file content. "
                     "README/file checks must be structural only (use `[]` or `['#']` for a heading)."
                 )
-            has_readme_check = True
+            elif non_empty_expected and task_prompt:
+                invented = [s for s in non_empty_expected if not is_expected_value_grounded(s, task_prompt)]
+                if invented:
+                    issues.append(
+                        f"Check #{idx} (`{cmd}`) contains invented expected_output_contains {invented!r} not in the user prompt. "
+                        "Only copy expected values from the user prompt or use structural assertions (`[]` or `['#']`)."
+                    )
+            if "readme" in cmd.lower():
+                has_readme_check = True
         else:
             if not non_empty_expected:
                 issues.append(
@@ -321,6 +329,17 @@ _CODE_STEP_RE = re.compile(r"(?i)\b(create|write|implement|fix|update|build)\b.*
 _NON_CODE_ONLY_RE = re.compile(r"(?i)^\s*(run|execute|verify)\b|\b(readme\.md|sample\.txt)\b")
 
 
+_REPORT_DUP_CHECK_RE = re.compile(r"(?i)^(?:type|dir|findstr)\s+.*report\.md\b")
+
+
+def drop_duplicate_report_checks(plan: Plan, task_prompt: str) -> Plan:
+    """For report.md tasks, drop planner shell checks that duplicate deterministic report-check:* checks."""
+    if not re.search(r"(?i)\b[a-zA-Z0-9_/-]*report\.md\b", task_prompt or ""):
+        return plan
+    plan.runnable_checks = [chk for chk in plan.runnable_checks if not _REPORT_DUP_CHECK_RE.match(chk.command.strip())]
+    return plan
+
+
 def apply_coder_tool_hints(plan: Plan, available_tools: list[str]) -> Plan:
     """Ensure code-writing steps hint `delegate_to_coder` when available, or strip it when disabled."""
     if "delegate_to_coder" not in available_tools:
@@ -390,6 +409,7 @@ class Planner:
             total_tokens += resp2.total_tokens
             self._log_planner_latency(f"{mode}_retry", resp2.model, resp2.latency_ms, resp2.total_tokens, plan)
         plan = apply_coder_tool_hints(plan, self.tool_names)
+        plan = drop_duplicate_report_checks(plan, task_prompt)
         return plan, total_tokens
 
     def create_plan(

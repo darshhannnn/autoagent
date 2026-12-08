@@ -1679,3 +1679,52 @@ def test_claim_grounding_flags_hallucinated_numbers_and_models_and_runs_critic_o
     assert len(flagged_bad) == 2
     assert "GPT-3" in flagged_bad[0]
     assert "Qwen 3.5 17B" in flagged_bad[1] and "90%" in flagged_bad[1]
+
+
+def test_url_markdown_punctuation_stripping_and_structural_ungrounded_and_duplicate_report_checks():
+    """Verify **url** stripping, ungrounded values rejected on type <file>, and duplicate report shell checks dropped."""
+    from autoagent.planner import drop_duplicate_report_checks, validate_runnable_checks
+    from autoagent.verifier import _extract_urls, _normalize_url
+
+    # 1. Markdown bold/italic/backtick/paren punctuation stripped cleanly from extracted URLs
+    text = (
+        "- **https://example.org/guide/** — bold URL\n"
+        "- (`https://example.org/two/`).\n"
+        "- [link](https://example.org/three), and _https://example.org/four_!\n"
+    )
+    extracted = _extract_urls(text)
+    assert [_normalize_url(u) for u in extracted] == [
+        "https://example.org/guide",
+        "https://example.org/two",
+        "https://example.org/three",
+        "https://example.org/four",
+    ]
+
+    # 2. Structural `type report.md` with invented "Source URL 1" is rejected by validate_runnable_checks
+    bad_plan = Plan(
+        goal="Write report.md",
+        success_criteria=["report.md exists"],
+        steps=[PlanStep(id=1, description="Write report.md")],
+        runnable_checks=[
+            RunnableCheck(
+                criterion="report.md exists",
+                command="type report.md",
+                expected_output_contains=["Source URL 1", "Source URL 2"],
+            )
+        ],
+    )
+    issues = validate_runnable_checks(bad_plan, "Research 8GB VRAM and write report.md")
+    assert any("invented" in i.lower() for i in issues)
+
+    # 3. Duplicate planner shell checks (`type report.md`, `dir report.md`) dropped for report.md tasks
+    dup_plan = Plan(
+        goal="Write report.md",
+        success_criteria=["report.md exists"],
+        steps=[PlanStep(id=1, description="Write report.md")],
+        runnable_checks=[
+            RunnableCheck(criterion="report.md exists", command="type report.md", expected_output_contains=["#"]),
+            RunnableCheck(criterion="report.md exists", command="dir report.md", expected_output_contains=["report.md"]),
+        ],
+    )
+    cleaned = drop_duplicate_report_checks(dup_plan, "Research 8GB VRAM and write report.md")
+    assert cleaned.runnable_checks == []

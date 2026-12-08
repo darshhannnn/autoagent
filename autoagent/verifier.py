@@ -82,7 +82,8 @@ def _criterion_matches(criterion: str, check_criterion: str, *, check_command: s
     return criterion_matches(criterion, check_criterion, check_command=check_command)
 
 
-_URL_RE = re.compile(r"https?://[^\s<>\"'\)\]]+", re.IGNORECASE)
+_URL_RE = re.compile(r"https?://[^\s<>\"'\)\]\*`]+", re.IGNORECASE)
+_URL_TRIM_CHARS = ".,;:!?)]>*_`'\""
 _REPORT_MD_PROMPT_RE = re.compile(r"(?i)\b([a-zA-Z0-9_/-]*report\.md)\b")
 _QUOTED_HEADING_RE = re.compile(r'["`\'“](##\s+[^"`\'”\n]+)["`\'”]')
 _WORD_RANGE_RE = re.compile(r"(?i)between\s+(\d+)\s+and\s+(\d+)\s+words")
@@ -91,8 +92,8 @@ _MUST_BE_FETCHED_RE = re.compile(r"(?i)(?:actually\s+fetched|did\s+not\s+fetch|f
 
 
 def _normalize_url(url: str) -> str:
-    """Normalize a URL for provenance matching (strip trailing punctuation/fragment/slash, lowercase host)."""
-    cleaned = url.strip().rstrip(".,;:!?)]>'\"")
+    """Normalize a URL for provenance matching (strip Markdown/sentence punctuation, fragment, trailing slash)."""
+    cleaned = url.strip().lstrip("(<[*_`'\"").rstrip(_URL_TRIM_CHARS)
     cleaned = cleaned.split("#", 1)[0]
     cleaned = cleaned.rstrip("/")
     m = re.match(r"^(https?://[^/]+)(.*)$", cleaned, re.IGNORECASE)
@@ -102,10 +103,10 @@ def _normalize_url(url: str) -> str:
 
 
 def _extract_urls(text: str) -> list[str]:
-    """Extract raw http(s) URLs from text with trailing markdown/sentence punctuation stripped."""
+    """Extract raw http(s) URLs from text with Markdown and sentence punctuation stripped."""
     out: list[str] = []
     for raw in _URL_RE.findall(text):
-        cleaned = raw.rstrip(".,;:!?)]>'\"")
+        cleaned = raw.lstrip("(<[*_`'\"").rstrip(_URL_TRIM_CHARS)
         if cleaned:
             out.append(cleaned)
     return out
@@ -667,7 +668,7 @@ def execute_runnable_checks(
         )
         ungrounded = (
             [s for s in effective_expected if not is_expected_value_grounded(s, task_prompt)]
-            if (task_prompt and not structural_file)
+            if task_prompt
             else []
         )
         tool_res = registry.execute("run_shell", {"command": chk.command}, ctx)
