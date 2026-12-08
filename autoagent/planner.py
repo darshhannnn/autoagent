@@ -3,27 +3,70 @@
 from __future__ import annotations
 
 import json
+import re
 from typing import Any
 
 from autoagent.models import ModelRouter
 from autoagent.schemas import Plan
 
-_PLANNER_SYSTEM = """You are the Planner for autoagent, an autonomous local AI agent operating inside a sandboxed workspace directory on Windows.
+_PLANNER_SYSTEM = """You are the Planner for autoagent on Windows 11 (cmd/PowerShell).
+Output a concise JSON plan (2 to 6 steps) with explicit `success_criteria` and executable `runnable_checks`.
 
-Your job is to break the user's task into a clear, concise, actionable JSON plan (2 to 6 steps) with explicit `success_criteria` AND executable `runnable_checks`.
-
-Guidelines:
-- All paths are ALREADY relative to the workspace root (e.g. `wordstats/cli.py`, NOT `workspace/wordstats/cli.py`).
-- Keep steps concrete and minimal. Combine closely related actions when sensible.
-- For Python projects with a CLI entry point, include `__init__.py` and `__main__.py` inside the package directory so `python -m <package> ...` works directly from the workspace root.
-- MANDATORY END-TO-END STEP: Whenever the task creates a script, CLI, or user-facing deliverable, include a final step that creates a concrete sample input (if needed) and runs the REAL entry point on that real sample input (e.g., `python -m wordstats sample.txt`), plus runs `pytest` if tests exist. Unit tests on helper functions alone are NEVER sufficient.
-- MANDATORY RUNNABLE CHECKS: Populate `runnable_checks` with at least one concrete shell command (`command`, `expected_exit_code`, `expected_output_contains`) for every user-facing deliverable so the Verifier can execute them independently in the sandbox.
-  - Use allowlisted workspace commands such as `pytest ...`, `python <script>.py`, or `python -m <pkg> <args>` (NEVER `python -c`).
-  - Each `runnable_check.criterion` should match one of `success_criteria`.
+Rules:
+- Platform is Windows (cmd/PowerShell). NEVER use Unix-only commands (`test -f`, `[ -f`, `grep`, `awk`, `sed`, `bash`, `sh`, `cat`).
+- Working directory (cwd) is ALREADY `workspace/`. NEVER prefix file paths or commands with `workspace/` (use `wordstats/cli.py`, `pytest wordstats`, `python -m wordstats sample.txt`).
+- For Python CLI projects, include `__init__.py` and `__main__.py` inside the package so `python -m <pkg> <args>` works from cwd.
+- MANDATORY END-TO-END STEP: Always include a step that creates a real sample input file (if applicable) and runs the real CLI / script entry point on it, plus runs `pytest` when tests exist.
+- MANDATORY RUNNABLE CHECKS: Populate `runnable_checks` with concrete Windows commands (`pytest ...`, `python -m <pkg> <args>`, `python <script>.py` — NEVER `python -c` or `test -f`). Every check MUST specify non-empty `expected_output_contains` substrings proving real behavior (exit code 0 alone is rejected).
 - Only reference tools from the available tools list.
-- Every step must have an integer `id` starting at 1, a clear `description`, an `expected_output`, and optional `tools_hint`.
-- `success_criteria` must be a non-empty list of concrete, objectively verifiable statements.
 """
+
+_UNIX_ONLY_CMD_RE = re.compile(
+    r"(?i)(?:^|[;&|]\s*)(?:test\s+-[a-z]|\[+\s+-[a-z]|bash\b|sh\s+-c|grep\b|awk\b|sed\b|cat\b|touch\b|chmod\b)"
+)
+_PYTHON_INLINE_CHECK_RE = re.compile(r"(?i)\bpython3?(?:\.exe)?\s+(?:[^\s]+\s+)*-c(?:\s|$|['\"])")
+_WORKSPACE_PREFIX_RE = re.compile(r"(?i)(?:^|\s|['\"])workspace[/\\]")
+_CLI_TASK_RE = re.compile(r"(?i)\b(cli|entry\s*point|command[- ]line)\b")
+
+
+def validate_runnable_checks(plan: Plan, task_prompt: str = "") -> list[str]:
+    """Validate planned runnable_checks for Windows compatibility and meaningful output assertions."""
+    issues: list[str] = []
+    has_deliverable_run_check = False
+
+    for idx, chk in enumerate(plan.runnable_checks, start=1):
+        cmd = chk.command.strip()
+        if not cmd:
+            issues.append(f"Check #{idx} has an empty command.")
+            continue
+        if _UNIX_ONLY_CMD_RE.search(cmd):
+            issues.append(
+                f"Check #{idx} uses a Unix-only command (`{cmd}`), which fails on Windows. "
+                "Use Windows-compatible commands like `python ...` or `pytest ...`."
+            )
+        if _PYTHON_INLINE_CHECK_RE.search(cmd):
+            issues.append(
+                f"Check #{idx} uses blocked inline `python -c` (`{cmd}`). Run a script file or `python -m <pkg>` instead."
+            )
+        if _WORKSPACE_PREFIX_RE.search(cmd):
+            issues.append(
+                f"Check #{idx} prefixes a path with `workspace/` (`{cmd}`). cwd is already workspace/; omit `workspace/`."
+            )
+        if not chk.expected_output_contains or not any(s.strip() for s in chk.expected_output_contains):
+            issues.append(
+                f"Check #{idx} (`{cmd}`) has empty `expected_output_contains`. "
+                "Provide at least one expected output substring to prove real behavior."
+            )
+        lower_cmd = cmd.lower()
+        if ("python " in lower_cmd or lower_cmd.startswith("python")) and "pytest" not in lower_cmd:
+            has_deliverable_run_check = True
+
+    if _CLI_TASK_RE.search(task_prompt) and not has_deliverable_run_check:
+        issues.append(
+            "Task requires a CLI / entry point, but `runnable_checks` has no end-to-end command running the CLI "
+            "(e.g., `python -m <package> sample.txt`) with non-empty `expected_output_contains`."
+        )
+    return issues
 
 
 def compact_step_results(step_results: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -76,6 +119,43 @@ class Planner:
             }
         )
 
+    def _plan_with_check_validation(
+        self,
+        messages: list[dict[str, Any]],
+        task_prompt: str,
+        *,
+        mode: str,
+        temperature: float,
+    ) -> tuple[Plan, int]:
+        plan, resp = self.router.chat_structured("planner", messages, Plan, temperature=temperature)
+        total_tokens = resp.total_tokens
+        self._log_planner_latency(mode, resp.model, resp.latency_ms, resp.total_tokens, plan)
+
+        issues = validate_runnable_checks(plan, task_prompt)
+        if issues:
+            self.router._emit_audit(
+                {
+                    "event": "planner_checks_rejected",
+                    "mode": mode,
+                    "issues": issues,
+                }
+            )
+            retry_messages = messages + [
+                {"role": "assistant", "content": plan.model_dump_json()},
+                {
+                    "role": "user",
+                    "content": (
+                        "Your plan's `runnable_checks` failed validation:\n- "
+                        + "\n- ".join(issues)
+                        + "\n\nReturn a corrected JSON Plan fixing all issues above."
+                    ),
+                },
+            ]
+            plan, resp2 = self.router.chat_structured("planner", retry_messages, Plan, temperature=temperature)
+            total_tokens += resp2.total_tokens
+            self._log_planner_latency(f"{mode}_retry", resp2.model, resp2.latency_ms, resp2.total_tokens, plan)
+        return plan, total_tokens
+
     def create_plan(
         self,
         task_prompt: str,
@@ -99,9 +179,7 @@ class Planner:
             {"role": "system", "content": _PLANNER_SYSTEM},
             {"role": "user", "content": "\n".join(parts)},
         ]
-        plan, resp = self.router.chat_structured("planner", messages, Plan, temperature=0.1)
-        self._log_planner_latency("create_plan", resp.model, resp.latency_ms, resp.total_tokens, plan)
-        return plan, resp.total_tokens
+        return self._plan_with_check_validation(messages, task_prompt, mode="create_plan", temperature=0.1)
 
     def replan(
         self,
@@ -137,6 +215,4 @@ class Planner:
             {"role": "system", "content": _PLANNER_SYSTEM},
             {"role": "user", "content": "\n".join(parts)},
         ]
-        plan, resp = self.router.chat_structured("planner", messages, Plan, temperature=0.2)
-        self._log_planner_latency("replan", resp.model, resp.latency_ms, resp.total_tokens, plan)
-        return plan, resp.total_tokens
+        return self._plan_with_check_validation(messages, task_prompt, mode="replan", temperature=0.2)

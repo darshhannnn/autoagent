@@ -676,3 +676,50 @@ def test_replan_compacts_step_results_and_logs_planner_latency(tmp_path: Path):
     assert "SECRET_BULKY_FILE_BODY" not in sent_prompt
     assert "Command exited with status 4" in sent_prompt
     assert any(e.get("event") == "planner_latency" and e.get("mode") == "replan" for e in audit_events)
+
+
+def test_planner_rejects_unix_checks_and_empty_expected_output_then_retries(tmp_path: Path):
+    from autoagent.planner import validate_runnable_checks
+
+    cfg = make_config(tmp_path)
+    bad_plan = Plan(
+        goal="Build CLI",
+        success_criteria=["CLI works"],
+        steps=[PlanStep(id=1, description="Write CLI")],
+        runnable_checks=[
+            RunnableCheck(criterion="file exists", command="test -f workspace/wordstats/cli.py", expected_output_contains=[]),
+            RunnableCheck(criterion="pytest passes", command="pytest wordstats", expected_output_contains=[]),
+        ],
+    )
+    issues = validate_runnable_checks(bad_plan, "Create a CLI in workspace/wordstats")
+    assert any("Unix-only" in i for i in issues)
+    assert any("workspace/" in i for i in issues)
+    assert any("expected_output_contains" in i for i in issues)
+    assert any("CLI" in i for i in issues)
+
+    fixed_plan = Plan(
+        goal="Build CLI",
+        success_criteria=["pytest passes", "CLI prints word counts"],
+        steps=[PlanStep(id=1, description="Write wordstats package and test it")],
+        runnable_checks=[
+            RunnableCheck(criterion="pytest passes", command="pytest wordstats", expected_output_contains=["passed"]),
+            RunnableCheck(
+                criterion="CLI prints word counts",
+                command="python -m wordstats sample.txt",
+                expected_output_contains=["hello: 3"],
+            ),
+        ],
+    )
+    assert validate_runnable_checks(fixed_plan, "Create a CLI in workspace/wordstats") == []
+
+    audit_events: list[dict] = []
+    router = ScriptedRouter(cfg, {"planner": [bad_plan, fixed_plan]})
+    router.audit_callback = audit_events.append
+    planner = Planner(router, tool_names=["write_file", "run_shell"])
+    result_plan, _ = planner.create_plan("Create a CLI in workspace/wordstats")
+
+    assert len(router.calls) == 2
+    assert "Windows" in router.calls[0][1][0]["content"]
+    assert "Unix-only" in router.calls[1][1][-1]["content"]
+    assert result_plan.runnable_checks[1].command == "python -m wordstats sample.txt"
+    assert any(e.get("event") == "planner_checks_rejected" for e in audit_events)
