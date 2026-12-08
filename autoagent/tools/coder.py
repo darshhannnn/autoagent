@@ -128,11 +128,13 @@ def delegate_to_coder(
     apply_changes: bool = True,
     ctx: ToolContext | None = None,
 ) -> ToolResult:
-    """Delegate a code-writing or code-editing subtask to the specialized coder model.
+    """Delegate code-writing or code-editing to the specialized coder model.
+
+    Batch ALL related files into ONE single call by passing every path in `target_files` to minimize model swaps.
 
     Args:
-        task_description: Detailed specification of the code to write or modify.
-        target_files: Optional list of existing or target relative file paths in the workspace.
+        task_description: Detailed specification of all files to write or modify in one batch.
+        target_files: List of all relative file paths in the workspace to create or update together.
         apply_changes: If true (default), write the returned files directly into the workspace.
     """
     assert ctx is not None

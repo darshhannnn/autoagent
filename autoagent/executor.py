@@ -32,8 +32,8 @@ def build_executor_system_prompt(has_coder: bool) -> str:
     """Build the executor system prompt, omitting delegate_to_coder completely when disabled."""
     if has_coder:
         coder_rule = (
-            "- When `Suggested Tools` includes `delegate_to_coder`, call `delegate_to_coder` directly "
-            "(it writes and syntax-checks Python files cleanly).\n"
+            "- BATCH CODE WRITING: When `Suggested Tools` includes `delegate_to_coder`, batch ALL code, test, and documentation files for the step into ONE single `delegate_to_coder` call "
+            "passing every file path in `target_files` (instead of calling `delegate_to_coder` one file at a time; each separate call triggers a slow model swap).\n"
         )
     else:
         coder_rule = "- Write and edit files directly using `write_file` and `edit_file`.\n"

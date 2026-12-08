@@ -1254,3 +1254,18 @@ def test_no_coder_omits_delegate_from_prompts_and_non_interactive_denial_recover
     assert "delegate_to_coder" not in planner_calls[0][0]["content"]
     assert "delegate_to_coder" not in exec_calls[0][0]["content"]
     assert "delegate_to_coder" not in exec_calls[0][1]["content"]
+
+
+def test_planner_and_executor_prompts_instruct_batching_delegate_to_coder():
+    from autoagent.executor import build_executor_system_prompt
+    from autoagent.planner import build_planner_system_prompt
+
+    p_on = build_planner_system_prompt(has_coder=True)
+    e_on = build_executor_system_prompt(has_coder=True)
+    assert "BATCH CODE WRITING" in p_on and "ONE single" in p_on
+    assert "BATCH CODE WRITING" in e_on and "target_files" in e_on and "ONE single" in e_on
+
+    p_off = build_planner_system_prompt(has_coder=False)
+    e_off = build_executor_system_prompt(has_coder=False)
+    assert "delegate_to_coder" not in p_off
+    assert "delegate_to_coder" not in e_off
