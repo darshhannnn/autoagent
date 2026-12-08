@@ -54,6 +54,7 @@ class BudgetsConfig(BaseModel):
     max_steps: int = 25
     max_time_seconds: float = 1200.0
     max_tokens: int = 120_000
+    research_max_tokens: int = 240_000
     max_replans: int = 3
     loop_detection_threshold: int = 3
 

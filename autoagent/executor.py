@@ -193,6 +193,7 @@ class Executor:
 
         recorded_calls: list[dict[str, Any]] = []
         step_tokens = 0
+        prev_prompt_tokens = 0
         executed_any_tool = False
         last_tool_failed = False
         no_tool_bounces = 0
@@ -220,8 +221,15 @@ class Executor:
                 )
 
             resp = self.router.chat("executor", messages, tools=all_ollama_tools, temperature=0.1)
-            step_tokens += resp.total_tokens
-            budget.record_tokens(resp.total_tokens)
+            new_toks = budget.record_turn_tokens(
+                resp.prompt_tokens,
+                resp.completion_tokens,
+                resp.total_tokens,
+                prev_prompt_tokens=prev_prompt_tokens,
+            )
+            step_tokens += new_toks
+            if resp.prompt_tokens > 0:
+                prev_prompt_tokens = resp.prompt_tokens
 
             if resp.tool_calls:
                 assistant_msg: dict[str, Any] = {

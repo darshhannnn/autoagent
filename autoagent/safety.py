@@ -87,6 +87,16 @@ class AuditLogger:
         return events
 
 
+_RESEARCH_TASK_RE = re.compile(r"(?i)\b(?:web_search|fetch_url|research\b|report\.md)\b")
+
+
+def classify_task_type(task_prompt: str) -> str:
+    """Classify task prompt to select per-task-type budgets ('research' vs 'default')."""
+    if _RESEARCH_TASK_RE.search(task_prompt or ""):
+        return "research"
+    return "default"
+
+
 class BudgetTracker:
     """Tracks per-task step, active time (ignoring sleep/suspend gaps >120s), token, and replan budgets."""
 
@@ -114,6 +124,7 @@ class BudgetTracker:
 
         self.steps_taken = initial_steps
         self.tokens_used = initial_tokens
+        self.cumulative_tokens_used = initial_tokens
         self.replan_count = initial_replans
         self._prior_elapsed = initial_elapsed_seconds
         self._active_elapsed = initial_elapsed_seconds
@@ -164,6 +175,27 @@ class BudgetTracker:
     def record_tokens(self, tokens: int) -> None:
         if tokens > 0:
             self.tokens_used += tokens
+            self.cumulative_tokens_used += tokens
+
+    def record_turn_tokens(
+        self,
+        prompt_tokens: int,
+        completion_tokens: int,
+        total_tokens: int = 0,
+        *,
+        prev_prompt_tokens: int = 0,
+    ) -> int:
+        """Record only NEW tokens (new context delta + fresh model output), not cumulative prompt resends."""
+        if prompt_tokens > 0 or completion_tokens > 0:
+            new_prompt = max(0, prompt_tokens - max(0, prev_prompt_tokens))
+            new_tokens = new_prompt + max(0, completion_tokens)
+            self.tokens_used += new_tokens
+            self.cumulative_tokens_used += max(total_tokens, prompt_tokens + completion_tokens)
+            return new_tokens
+        if total_tokens > 0:
+            self.record_tokens(total_tokens)
+            return total_tokens
+        return 0
 
     def can_replan(self) -> bool:
         return self.replan_count < self.max_replans

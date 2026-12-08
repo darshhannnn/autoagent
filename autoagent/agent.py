@@ -13,7 +13,14 @@ from autoagent.config import AppConfig
 from autoagent.executor import Executor
 from autoagent.models import ModelExhaustedError, ModelRouter, OllamaClient
 from autoagent.planner import Planner
-from autoagent.safety import AuditLogger, BudgetExceededError, BudgetTracker, LoopDetector, SafetyPolicy
+from autoagent.safety import (
+    AuditLogger,
+    BudgetExceededError,
+    BudgetTracker,
+    LoopDetector,
+    SafetyPolicy,
+    classify_task_type,
+)
 from autoagent.schemas import Plan, TaskStatus, VerificationResult, utc_now_iso
 from autoagent.tools import ToolContext, ToolRegistry, build_default_registry
 from autoagent.verifier import Verifier, WorkspaceRegressionGuard, execute_runnable_checks
@@ -232,10 +239,16 @@ class AutonomousAgent:
 
         # Restore checkpoint if resuming after crash
         cp = checkpoint or {}
+        task_type = classify_task_type(task_prompt)
+        effective_max_tokens = (
+            max(self.config.budgets.max_tokens, self.config.budgets.research_max_tokens)
+            if task_type == "research"
+            else self.config.budgets.max_tokens
+        )
         budget = BudgetTracker(
             max_steps=self.config.budgets.max_steps,
             max_time_seconds=self.config.budgets.max_time_seconds,
-            max_tokens=self.config.budgets.max_tokens,
+            max_tokens=effective_max_tokens,
             max_replans=self.config.budgets.max_replans,
             initial_steps=int(cp.get("steps_taken", 0)),
             initial_tokens=int(cp.get("tokens_used", 0)),
@@ -613,8 +626,11 @@ class AutonomousAgent:
                 {
                     "event": "task_finished",
                     "status": final_status.value,
+                    "task_type": task_type,
                     "steps_taken": budget.steps_taken,
                     "tokens_used": budget.tokens_used,
+                    "cumulative_tokens_used": budget.cumulative_tokens_used,
+                    "max_tokens": budget.max_tokens,
                     "elapsed_seconds": round(budget.elapsed_seconds, 2),
                     "wall_elapsed_seconds": round(budget.wall_elapsed_seconds, 2),
                     "ignored_gap_seconds": round(budget.ignored_gap_seconds, 2),

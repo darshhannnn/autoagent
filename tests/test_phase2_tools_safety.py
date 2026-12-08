@@ -456,6 +456,29 @@ def test_active_time_budget_ignores_clock_gaps_and_retries_post_gap_shell_timeou
     assert any(e.get("event") == "clock_gap_ignored" and e.get("retrying") is True for e in audit.read_events())
 
 
+def test_per_task_type_budget_and_new_token_counting():
+    """Token budget counts only new context delta + completion tokens (not cumulative resends), and research gets a higher cap."""
+    from autoagent.safety import classify_task_type
+
+    assert classify_task_type("Research LLMs on 8GB VRAM and write report.md using web_search") == "research"
+    assert classify_task_type("Create a Python CLI wordstats package with pytest") == "default"
+
+    cfg = AppConfig()
+    assert cfg.budgets.research_max_tokens > cfg.budgets.max_tokens
+
+    bt = BudgetTracker(max_steps=20, max_time_seconds=600.0, max_tokens=6000)
+    # Turn 1: prompt=2000, completion=300 -> new=2300, cumulative=2300
+    assert bt.record_turn_tokens(2000, 300, 2300, prev_prompt_tokens=0) == 2300
+    # Turn 2: prompt=3200 (1200 new), completion=250 -> new=1450, cumulative=5750
+    assert bt.record_turn_tokens(3200, 250, 3450, prev_prompt_tokens=2000) == 1450
+    # Turn 3: prompt=4100 (900 new), completion=200 -> new=1100, cumulative=10050
+    assert bt.record_turn_tokens(4100, 200, 4300, prev_prompt_tokens=3200) == 1100
+
+    assert bt.tokens_used == 4850  # Well below 6000!
+    assert bt.cumulative_tokens_used == 10050  # Would have exceeded 6000 if counting resends!
+    bt.check()  # Must NOT raise BudgetExceededError!
+
+
 def test_write_file_unescape_only_when_zero_real_newlines(env):
     _, ws, _, _, reg, ctx, _ = env
 
