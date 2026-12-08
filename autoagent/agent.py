@@ -237,7 +237,15 @@ class AutonomousAgent:
             initial_tokens=int(cp.get("tokens_used", 0)),
             initial_elapsed_seconds=float(cp.get("elapsed_seconds", 0.0)),
             initial_replans=int(cp.get("replan_count", 0)),
+            on_clock_gap=lambda gap_s: audit_logger.log(
+                {
+                    "event": "clock_gap_ignored",
+                    "source": "budget",
+                    "gap_seconds": round(gap_s, 2),
+                }
+            ),
         )
+        audit_logger.on_log = budget.tick
         loop_detector = LoopDetector(threshold=self.config.budgets.loop_detection_threshold)
 
         plan: Plan | None = None
@@ -592,6 +600,8 @@ class AutonomousAgent:
                     "steps_taken": budget.steps_taken,
                     "tokens_used": budget.tokens_used,
                     "elapsed_seconds": round(budget.elapsed_seconds, 2),
+                    "wall_elapsed_seconds": round(budget.wall_elapsed_seconds, 2),
+                    "ignored_gap_seconds": round(budget.ignored_gap_seconds, 2),
                     "replan_count": budget.replan_count,
                     "error": final_error,
                     "report_path": str(report_path),

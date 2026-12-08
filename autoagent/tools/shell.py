@@ -6,11 +6,15 @@ import os
 import re
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 from autoagent.safety import build_scrubbed_env
 from autoagent.schemas import ToolResult
 from autoagent.tools import ToolContext, tool
+
+_WALL_CLOCK = time.time
+_SLEEP_GAP_THRESHOLD_SECONDS = 120.0
 
 _LEADING_PYTEST_RE = re.compile(r"(?i)^\s*pytest(?:\.exe)?(?=\s|$)(.*)$")
 _PYTHON_M_PYTEST_RE = re.compile(r"(?i)^\s*(python3?(?:\.exe)?\s+-m\s+pytest)(?=\s|$)(.*)$")
@@ -72,28 +76,48 @@ def run_shell(command: str, timeout: int | None = None, ctx: ToolContext | None 
     env = build_scrubbed_env(Path(sys.executable).resolve().parent, workspace_root=ctx.workspace_root)
     exec_command = normalize_shell_command(command)
 
-    try:
-        proc = subprocess.run(
-            exec_command,
-            shell=True,
-            cwd=str(ctx.workspace_root.resolve()),
-            env=env,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=effective_timeout,
-        )
-    except subprocess.TimeoutExpired as exc:
-        return ToolResult(
-            tool_name="run_shell",
-            success=False,
-            output=(exc.stdout or "") if isinstance(exc.stdout, str) else "",
-            error=f"Command timed out after {effective_timeout:.1f}s",
-            metadata={"timed_out": True},
-        )
-    except Exception as exc:
-        return ToolResult(tool_name="run_shell", success=False, error=f"Shell execution failed: {exc}")
+    proc: subprocess.CompletedProcess[str] | None = None
+    for attempt in range(2):
+        t_start = _WALL_CLOCK()
+        try:
+            proc = subprocess.run(
+                exec_command,
+                shell=True,
+                cwd=str(ctx.workspace_root.resolve()),
+                env=env,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=effective_timeout,
+            )
+            break
+        except subprocess.TimeoutExpired as exc:
+            wall_delta = _WALL_CLOCK() - t_start
+            gap_threshold = max(_SLEEP_GAP_THRESHOLD_SECONDS, effective_timeout + 60.0)
+            if attempt == 0 and wall_delta > gap_threshold:
+                if ctx.audit_logger is not None:
+                    ctx.audit_logger.log(
+                        {
+                            "event": "clock_gap_ignored",
+                            "source": "run_shell",
+                            "command": command[:200],
+                            "gap_seconds": round(wall_delta, 2),
+                            "retrying": True,
+                        }
+                    )
+                continue
+            return ToolResult(
+                tool_name="run_shell",
+                success=False,
+                output=(exc.stdout or "") if isinstance(exc.stdout, str) else "",
+                error=f"Command timed out after {effective_timeout:.1f}s",
+                metadata={"timed_out": True},
+            )
+        except Exception as exc:
+            return ToolResult(tool_name="run_shell", success=False, error=f"Shell execution failed: {exc}")
+
+    assert proc is not None
 
     parts: list[str] = []
     if proc.stdout:

@@ -399,6 +399,63 @@ def test_loop_detector_workspace_fingerprint_edit_retest_vs_unchanged_loop(tmp_p
         ld.record("run_shell", {"command": "pytest"}, workspace_fingerprint=fp3)
 
 
+def test_active_time_budget_ignores_clock_gaps_and_retries_post_gap_shell_timeout(
+    tmp_path: Path, env, monkeypatch: pytest.MonkeyPatch
+):
+    """Time budget ignores sleep gaps >120s (logging clock_gap_ignored), and run_shell retries once on post-gap timeout."""
+    import subprocess
+    from autoagent.tools import shell as shell_mod
+
+    # 1. BudgetTracker active-time tracking with gap > 120s
+    fake_clock = [0.0]
+    gaps_logged: list[float] = []
+    bt = BudgetTracker(
+        max_steps=10,
+        max_time_seconds=100.0,
+        max_tokens=1000,
+        gap_threshold_seconds=120.0,
+        on_clock_gap=gaps_logged.append,
+        clock=lambda: fake_clock[0],
+    )
+    fake_clock[0] = 50.0
+    bt.check()
+    assert bt.elapsed_seconds == pytest.approx(50.0)
+
+    # Simulate 1000s OS sleep gap -> ignored, NOT counted toward 100s budget!
+    fake_clock[0] = 1050.0
+    bt.check()
+    assert len(gaps_logged) == 1 and gaps_logged[0] == pytest.approx(1000.0)
+    assert bt.elapsed_seconds == pytest.approx(50.0)
+    assert bt.wall_elapsed_seconds == pytest.approx(1050.0)
+    assert bt.ignored_gap_seconds == pytest.approx(1000.0)
+
+    # Another 60s of active time -> 110s > 100s -> budget exceeded
+    fake_clock[0] = 1110.0
+    with pytest.raises(BudgetExceededError) as exc_info:
+        bt.check()
+    assert exc_info.value.kind == "time"
+
+    # 2. run_shell post-gap TimeoutExpired retries once and logs clock_gap_ignored
+    _, _, _, audit, reg, ctx, _ = env
+    wall_times = iter([1000.0, 1600.0, 1600.1, 1600.2])  # 600s jump on attempt 1
+    monkeypatch.setattr(shell_mod, "_WALL_CLOCK", lambda: next(wall_times))
+
+    calls = {"n": 0}
+
+    def fake_run(*args, **kwargs):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise subprocess.TimeoutExpired(cmd="echo ok", timeout=60.0)
+        return subprocess.CompletedProcess(args="echo ok", returncode=0, stdout="RECOVERED_AFTER_SLEEP\n", stderr="")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    res = reg.execute("run_shell", {"command": "echo ok"}, ctx)
+    assert res.success, res.error
+    assert "RECOVERED_AFTER_SLEEP" in res.output
+    assert calls["n"] == 2
+    assert any(e.get("event") == "clock_gap_ignored" and e.get("retrying") is True for e in audit.read_events())
+
+
 def test_write_file_unescape_only_when_zero_real_newlines(env):
     _, ws, _, _, reg, ctx, _ = env
 

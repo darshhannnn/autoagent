@@ -46,13 +46,19 @@ class LoopDetectedError(Exception):
 class AuditLogger:
     """Thread-safe JSONL audit logger for model calls, tool calls, and safety events."""
 
-    def __init__(self, log_path: Path, task_id: str | None = None):
+    def __init__(self, log_path: Path, task_id: str | None = None, on_log: Any = None):
         self.log_path = log_path
         self.task_id = task_id
+        self.on_log = on_log
         self._lock = threading.Lock()
         self.log_path.parent.mkdir(parents=True, exist_ok=True)
 
     def log(self, event: dict[str, Any]) -> None:
+        if self.on_log is not None and event.get("event") != "clock_gap_ignored":
+            try:
+                self.on_log()
+            except Exception:
+                pass
         record = {
             "ts": utc_now_iso(),
             **({"task_id": self.task_id} if self.task_id else {}),
@@ -82,7 +88,7 @@ class AuditLogger:
 
 
 class BudgetTracker:
-    """Tracks per-task step, time, token, and replan budgets."""
+    """Tracks per-task step, active time (ignoring sleep/suspend gaps >120s), token, and replan budgets."""
 
     def __init__(
         self,
@@ -95,23 +101,52 @@ class BudgetTracker:
         initial_tokens: int = 0,
         initial_elapsed_seconds: float = 0.0,
         initial_replans: int = 0,
+        gap_threshold_seconds: float = 120.0,
+        on_clock_gap: Any = None,
         clock: Any = time.monotonic,
     ):
         self.max_steps = max_steps
         self.max_time_seconds = max_time_seconds
         self.max_tokens = max_tokens
         self.max_replans = max_replans
+        self.gap_threshold_seconds = gap_threshold_seconds
+        self._on_clock_gap = on_clock_gap
 
         self.steps_taken = initial_steps
         self.tokens_used = initial_tokens
         self.replan_count = initial_replans
         self._prior_elapsed = initial_elapsed_seconds
+        self._active_elapsed = initial_elapsed_seconds
+        self.ignored_gap_seconds = 0.0
         self._clock = clock
         self._started = self._clock()
+        self._last_tick = self._started
+
+    def tick(self) -> float:
+        """Advance active-time clock, ignoring any single gap exceeding gap_threshold_seconds (e.g. OS sleep)."""
+        now = self._clock()
+        delta = now - self._last_tick
+        self._last_tick = now
+        if delta < 0:
+            return self._active_elapsed
+        if self.gap_threshold_seconds > 0 and delta > self.gap_threshold_seconds:
+            self.ignored_gap_seconds += delta
+            if self._on_clock_gap is not None:
+                try:
+                    self._on_clock_gap(delta)
+                except Exception:
+                    pass
+        else:
+            self._active_elapsed += delta
+        return self._active_elapsed
 
     @property
     def elapsed_seconds(self) -> float:
-        return self._prior_elapsed + (self._clock() - self._started)
+        return self.tick()
+
+    @property
+    def wall_elapsed_seconds(self) -> float:
+        return self._prior_elapsed + max(0.0, self._clock() - self._started)
 
     def check(self) -> None:
         if self.steps_taken >= self.max_steps:
