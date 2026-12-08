@@ -84,11 +84,14 @@ def cmd_run(
     config: Optional[Path] = typer.Option(None, "--config", "-c", help="Path to config.yaml"),
     max_steps: Optional[int] = typer.Option(None, "--max-steps", help="Override step budget for this task"),
     no_interactive: bool = typer.Option(False, "--no-interactive", help="Do not prompt interactively for approvals"),
+    no_coder: bool = typer.Option(False, "--no-coder", help="Disable delegate_to_coder tool for this run"),
 ) -> None:
     """Run a single task end-to-end immediately with live Rich output."""
     cfg = _load_cfg(config)
     if max_steps is not None:
         cfg.budgets.max_steps = max_steps
+    if no_coder:
+        cfg.tools.enable_delegate_to_coder = False
 
     queue = TaskQueue(cfg.db_path)
     record = queue.add_task(task)

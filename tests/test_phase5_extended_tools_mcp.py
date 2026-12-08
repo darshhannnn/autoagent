@@ -56,6 +56,13 @@ def test_default_registry_includes_all_tools():
     }
     assert expected.issubset(names)
 
+    # Disabling delegate_to_coder via config omits it from the registry
+    cfg_no_coder = AppConfig()
+    cfg_no_coder.tools.enable_delegate_to_coder = False
+    reg_no_coder = build_default_registry(cfg_no_coder)
+    assert "delegate_to_coder" not in reg_no_coder.names()
+    assert "write_file" in reg_no_coder.names()
+
 
 def test_web_search_and_fetch_url(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
     ctx = make_ctx(tmp_path)

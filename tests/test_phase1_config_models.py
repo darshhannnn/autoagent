@@ -30,14 +30,15 @@ def test_load_default_config():
     assert cfg.ollama.base_url == "http://127.0.0.1:11434"
     assert cfg.ollama.max_loaded_models == 1
     assert cfg.models.roles["planner"][:2] == ["gemma4:latest", "qwen3:8b"]
-    assert cfg.models.roles["critic"][:2] == ["gemma4:latest", "qwen3.5:latest"]
+    assert cfg.models.roles["critic"][:2] == ["qwen3:8b", "qwen3.5:latest"]
+    assert cfg.models.roles["executor"][:2] == ["gemma4:latest", "qwen3:8b"]
     assert cfg.models.roles["planner"][-1].endswith("-cloud") or cfg.models.roles["planner"][-1].endswith(":cloud")
-    assert cfg.models.roles["executor"][0] == "qwen3:8b"
     assert cfg.models.roles["coder"][0] == "qwen2.5-coder:7b"
     assert cfg.models.roles["summarizer"] == ["gemma3:1b-it-qat"]
     assert "gpt-oss:20b" in cfg.models.avoid_models
     assert cfg.budgets.max_time_seconds == 1200.0
     assert cfg.budgets.max_steps == 25
+    assert cfg.tools.enable_delegate_to_coder is True
 
 
 def test_config_normalizes_localhost(tmp_path: Path):

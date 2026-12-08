@@ -16,11 +16,12 @@ models:
       - "gpt-oss:120b-cloud"
       - "nemotron-3-super:cloud"
     critic:
-      - "gemma4:latest"
+      - "qwen3:8b"
       - "qwen3.5:latest"
       - "gpt-oss:120b-cloud"
       - "nemotron-3-super:cloud"
     executor:
+      - "gemma4:latest"
       - "qwen3:8b"
       - "gpt-oss:20b-cloud"
     coder:
@@ -32,6 +33,9 @@ models:
       - "gemma3:1b-it-qat"
   avoid_models:
     - "gpt-oss:20b"
+
+tools:
+  enable_delegate_to_coder: true
 
 workspace:
   root: "./workspace"

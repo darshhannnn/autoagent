@@ -399,7 +399,10 @@ def build_default_registry(config: AppConfig | None = None, include_extended: bo
     registry.load_module_tools(pyexec_mod, source="builtin:python_exec")
 
     if include_extended:
-        for mod_name in ("web", "browser", "coder"):
+        extended_mods = ["web", "browser"]
+        if config is None or config.tools.enable_delegate_to_coder:
+            extended_mods.append("coder")
+        for mod_name in extended_mods:
             try:
                 mod = importlib.import_module(f"autoagent.tools.{mod_name}")
                 registry.load_module_tools(mod, source=f"builtin:{mod_name}")

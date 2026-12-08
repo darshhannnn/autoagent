@@ -90,6 +90,10 @@ class DashboardConfig(BaseModel):
     port: int = 8765
 
 
+class ToolsConfig(BaseModel):
+    enable_delegate_to_coder: bool = True
+
+
 class MCPServerConfig(BaseModel):
     transport: str = "stdio"  # stdio | sse
     command: str | None = None
@@ -109,6 +113,7 @@ class AppConfig(BaseModel):
     scheduler: SchedulerConfig = Field(default_factory=SchedulerConfig)
     approvals: ApprovalsConfig = Field(default_factory=ApprovalsConfig)
     dashboard: DashboardConfig = Field(default_factory=DashboardConfig)
+    tools: ToolsConfig = Field(default_factory=ToolsConfig)
     mcp_servers: dict[str, MCPServerConfig] = Field(default_factory=dict)
 
     # Non-serialized runtime metadata
