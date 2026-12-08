@@ -11,6 +11,42 @@ from autoagent.schemas import ToolResult
 from autoagent.tools import ToolContext, tool
 
 
+_CODE_FILE_EXTENSIONS = frozenset(
+    {
+        ".py",
+        ".js",
+        ".jsx",
+        ".ts",
+        ".tsx",
+        ".json",
+        ".yaml",
+        ".yml",
+        ".toml",
+        ".sh",
+        ".ps1",
+        ".bat",
+        ".cmd",
+        ".sql",
+        ".html",
+        ".css",
+        ".c",
+        ".cpp",
+        ".h",
+        ".hpp",
+        ".rs",
+        ".go",
+        ".java",
+        ".rb",
+        ".php",
+    }
+)
+
+
+def is_code_file(path_str: str) -> bool:
+    """Return True if path_str has a recognized code/config file extension allowed for delegate_to_coder."""
+    return Path(path_str.strip()).suffix.lower() in _CODE_FILE_EXTENSIONS
+
+
 def _collect_workspace_py_context(
     workspace_root: Path,
     exclude_rel_paths: set[str],
@@ -134,13 +170,14 @@ def delegate_to_coder(
     apply_changes: bool = True,
     ctx: ToolContext | None = None,
 ) -> ToolResult:
-    """Delegate code-writing or code-editing to the specialized coder model.
+    """Delegate code-writing or code-editing to the specialized coder model (code files ONLY: .py, .js, .ts, .json, etc.).
 
-    Batch ALL related files into ONE single call by passing every path in `target_files` to minimize model swaps.
+    Do NOT use this tool for prose, Markdown reports, README.md, notes.md, or plain text files — write non-code files directly with `write_file`.
+    Batch ALL related code files into ONE single call by passing every path in `target_files` to minimize model swaps.
 
     Args:
-        task_description: Detailed specification of all files to write or modify in one batch.
-        target_files: List of all relative file paths in the workspace to create or update together.
+        task_description: Detailed specification of all code files to write or modify in one batch.
+        target_files: List of all relative code file paths in the workspace to create or update together.
         apply_changes: If true (default), write the returned files directly into the workspace.
     """
     assert ctx is not None
@@ -149,6 +186,17 @@ def delegate_to_coder(
             tool_name="delegate_to_coder",
             success=False,
             error="No ModelRouter available in ToolContext for delegate_to_coder",
+        )
+
+    non_code_targets = [rel for rel in (target_files or []) if not is_code_file(rel)]
+    if non_code_targets:
+        return ToolResult(
+            tool_name="delegate_to_coder",
+            success=False,
+            error=(
+                f"delegate_to_coder only supports code files (e.g. .py, .js, .ts, .json); "
+                f"refused non-code file(s): {non_code_targets}. Write non-code files directly using write_file."
+            ),
         )
 
     existing_context_parts: list[str] = []
@@ -247,8 +295,12 @@ def delegate_to_coder(
 
     applied: list[str] = []
     previews: list[str] = []
+    rejected_non_code: list[str] = []
 
     for rel_path, content in parsed_files:
+        if not is_code_file(rel_path):
+            rejected_non_code.append(rel_path)
+            continue
         target = ctx.safety.resolve_workspace_path(rel_path)
         if apply_changes:
             target.parent.mkdir(parents=True, exist_ok=True)
@@ -258,6 +310,16 @@ def delegate_to_coder(
             previews.append(f"WRITE {rel_path} ({len(content)} chars)")
         else:
             previews.append(f"PROPOSED WRITE {rel_path}:\n{content[:800]}")
+
+    if not previews and rejected_non_code:
+        return ToolResult(
+            tool_name="delegate_to_coder",
+            success=False,
+            error=(
+                f"delegate_to_coder only supports code files; refused non-code output file(s): {rejected_non_code}. "
+                "Write non-code files directly using write_file."
+            ),
+        )
 
     model_name = last_resp.model if last_resp else "coder"
     tokens = last_resp.total_tokens if last_resp else 0

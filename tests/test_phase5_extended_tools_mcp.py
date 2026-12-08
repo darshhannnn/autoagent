@@ -175,7 +175,9 @@ def test_delegate_to_coder_write_syntax_retry_and_traversal_block(tmp_path: Path
     assert not res3.success
     assert not (ctx.workspace_root.parent / "evil.py").exists()
 
-    # 3. Sentinel multi-file output preserves nested ``` fences inside README.md without truncation
+    # 3. Sentinel multi-file parsing preserves nested ``` fences (tested on parse_coder_files directly)
+    from autoagent.tools.coder import parse_coder_files
+
     sentinel_multi = (
         "=== FILE: pkg/helper.py ===\n"
         "def helper():\n"
@@ -193,19 +195,29 @@ def test_delegate_to_coder_write_syntax_retry_and_traversal_block(tmp_path: Path
         "```\n"
         "=== END FILE ===\n"
     )
-    ctx.router = FakeRouter([sentinel_multi])
-    res4 = reg.execute(
+    parsed_multi = dict(parse_coder_files(sentinel_multi))
+    assert "## Usage" in parsed_multi["README.md"]
+    assert "## Tests" in parsed_multi["README.md"]
+    assert "python -m wordstats sample.txt" in parsed_multi["README.md"]
+    assert parsed_multi["pkg/helper.py"].strip() == "def helper():\n    return 42"
+
+    # 3b. delegate_to_coder rejects non-code files (like report.md, README.md, notes.txt)
+    ctx.router = FakeRouter(["=== FILE: report.md ===\n# Report\n=== END FILE ==="])
+    res_noncode = reg.execute(
         "delegate_to_coder",
-        {"task_description": "Write helper and README", "target_files": ["pkg/helper.py", "README.md"]},
+        {"task_description": "Write report", "target_files": ["report.md"]},
         ctx,
     )
-    assert res4.success
-    readme_text = (ctx.workspace_root / "README.md").read_text(encoding="utf-8")
-    assert "## Usage" in readme_text
-    assert "## Tests" in readme_text
-    assert "python -m wordstats sample.txt" in readme_text
-    assert "pytest" in readme_text
-    assert (ctx.workspace_root / "pkg" / "helper.py").read_text(encoding="utf-8").strip() == "def helper():\n    return 42"
+    assert not res_noncode.success
+    assert "only supports code files" in res_noncode.error
+    assert "write_file" in res_noncode.error
+    assert not (ctx.workspace_root / "report.md").exists()
+
+    # Even without target_files, non-code output from coder is refused
+    ctx.router = FakeRouter(["=== FILE: notes.txt ===\nsome prose\n=== END FILE ==="])
+    res_noncode2 = reg.execute("delegate_to_coder", {"task_description": "Write notes"}, ctx)
+    assert not res_noncode2.success
+    assert not (ctx.workspace_root / "notes.txt").exists()
 
     # 4. Accidental ```python fence inside sentinel block for .py file is stripped (while .md keeps fences)
     wrapped_py = (

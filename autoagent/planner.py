@@ -31,8 +31,9 @@ Rules:
 def build_planner_system_prompt(has_coder: bool) -> str:
     if has_coder:
         coder_rule = (
-            "- BATCH CODE WRITING: Combine ALL initial code, test, and documentation files (package modules, `__init__.py`, `__main__.py`, pytest tests, README) "
-            'into ONE single code-writing step with `tools_hint: ["delegate_to_coder"]` listing all target files, rather than splitting file creation across multiple steps (minimizes GPU model swaps).\n'
+            "- BATCH CODE WRITING: Combine ALL initial code files (package modules, `__init__.py`, `__main__.py`, pytest tests — code extensions `.py`/`.js`/`.ts`/`.json` ONLY) "
+            'into ONE single code-writing step with `tools_hint: ["delegate_to_coder"]` listing all code files. '
+            'NEVER use `delegate_to_coder` for prose, research reports (`report.md`), `README.md`, `notes.md`, or `.txt` files — write non-code files directly with `write_file`.\n'
         )
     else:
         coder_rule = '- For code-writing steps, set `tools_hint` to `["write_file"]` (creates parent directories automatically).\n'
