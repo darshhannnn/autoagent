@@ -11,13 +11,15 @@ ollama:
 models:
   roles:
     planner:
+      - "gemma4:latest"
+      - "qwen3:8b"
       - "gpt-oss:120b-cloud"
       - "nemotron-3-super:cloud"
-      - "qwen3:8b"
     critic:
+      - "gemma4:latest"
+      - "qwen3.5:latest"
       - "gpt-oss:120b-cloud"
       - "nemotron-3-super:cloud"
-      - "qwen3:8b"
     executor:
       - "qwen3:8b"
       - "gpt-oss:20b-cloud"

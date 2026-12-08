@@ -29,7 +29,9 @@ def test_load_default_config():
     cfg = load_config(Path("config.yaml"))
     assert cfg.ollama.base_url == "http://127.0.0.1:11434"
     assert cfg.ollama.max_loaded_models == 1
-    assert cfg.models.roles["planner"][0] == "gpt-oss:120b-cloud"
+    assert cfg.models.roles["planner"][:2] == ["gemma4:latest", "qwen3:8b"]
+    assert cfg.models.roles["critic"][:2] == ["gemma4:latest", "qwen3.5:latest"]
+    assert cfg.models.roles["planner"][-1].endswith("-cloud") or cfg.models.roles["planner"][-1].endswith(":cloud")
     assert cfg.models.roles["executor"][0] == "qwen3:8b"
     assert cfg.models.roles["coder"][0] == "qwen2.5-coder:7b"
     assert cfg.models.roles["summarizer"] == ["gemma3:1b-it-qat"]
@@ -116,8 +118,70 @@ def test_router_fallback_on_cloud_auth_error():
     assert resp.model == "qwen3:8b"
     assert resp.content == "ok from local"
     assert resp.total_tokens == 15
-    assert len(audit_events) == 3
-    assert audit_events[0]["error_type"] == "ModelAuthError"
+    assert len(audit_events) == 4  # circuit_breaker_opened + 3 model_calls
+    assert any(e.get("event") == "circuit_breaker_opened" and e.get("model") == "gpt-oss:120b-cloud" for e in audit_events)
+    assert any(e.get("error_type") == "ModelAuthError" for e in audit_events)
+    client.close()
+
+
+@respx.mock
+def test_circuit_breaker_skips_402_cloud_model_for_30_minutes_and_logs_load_duration():
+    cfg = AppConfig()
+    cfg.models.roles["planner"] = ["gpt-oss:120b-cloud", "gemma4:latest"]
+    cfg.models.roles["executor"] = ["qwen3:8b"]
+    hits: dict[str, int] = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        model = body["model"]
+        hits[model] = hits.get(model, 0) + 1
+        if model == "gpt-oss:120b-cloud":
+            return httpx.Response(402, json={"error": "Add usage credits"})
+        return httpx.Response(
+            200,
+            json={
+                "message": {"role": "assistant", "content": f"ok:{model}"},
+                "load_duration": 12_500_000_000,  # 12.5s in ns
+                "prompt_eval_count": 10,
+                "eval_count": 5,
+            },
+        )
+
+    respx.post("http://127.0.0.1:11434/api/chat").mock(side_effect=handler)
+
+    now = [100.0]
+    audit_events: list[dict] = []
+    client = OllamaClient(cfg, sleep_fn=lambda _: None)
+    router = ModelRouter(cfg, client, audit_callback=audit_events.append, circuit_breaker_seconds=1800.0, clock=lambda: now[0])
+
+    # Call 1: hits cloud (402 -> trips breaker once), falls back to gemma4:latest
+    r1 = router.chat("planner", [{"role": "user", "content": "p1"}])
+    assert r1.model == "gemma4:latest"
+    assert r1.load_duration_ms == 12500.0
+    assert hits["gpt-oss:120b-cloud"] == 1
+
+    # Call 2 (5 minutes later): cloud model is skipped with ZERO HTTP requests!
+    now[0] += 300.0
+    r2 = router.chat("planner", [{"role": "user", "content": "p2"}])
+    assert r2.model == "gemma4:latest"
+    assert hits["gpt-oss:120b-cloud"] == 1  # Still 1!
+
+    # Call 3 on different model logs model_swapped=True & swapped_from="gemma4:latest"
+    r3 = router.chat("executor", [{"role": "user", "content": "e1"}])
+    assert r3.model == "qwen3:8b"
+    swap_events = [e for e in audit_events if e.get("event") == "model_call" and e.get("model") == "qwen3:8b"]
+    assert swap_events[0]["model_swapped"] is True
+    assert swap_events[0]["swapped_from"] == "gemma4:latest"
+    assert swap_events[0]["load_duration_ms"] == 12500.0
+
+    # Breaker opened event was logged ONCE, not per call
+    breaker_events = [e for e in audit_events if e.get("event") == "circuit_breaker_opened"]
+    assert len(breaker_events) == 1
+
+    # After 30+ minutes, circuit resets and tries cloud again
+    now[0] += 1600.0
+    router.chat("planner", [{"role": "user", "content": "p3"}])
+    assert hits["gpt-oss:120b-cloud"] == 2
     client.close()
 
 

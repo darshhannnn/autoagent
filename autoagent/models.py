@@ -409,6 +409,8 @@ class OllamaClient:
             # Fallback estimate if Ollama omits token counts
             if total_tokens == 0:
                 total_tokens = max(1, (len(str(messages)) + len(content)) // 4)
+            load_duration_ns = int(data.get("load_duration") or 0)
+            load_duration_ms = round(load_duration_ns / 1_000_000.0, 2)
 
             return ModelResponse(
                 model=model,
@@ -418,6 +420,7 @@ class OllamaClient:
                 completion_tokens=completion_tokens,
                 total_tokens=total_tokens,
                 latency_ms=round(elapsed_ms, 2),
+                load_duration_ms=load_duration_ms,
                 raw=data,
             )
 
@@ -440,17 +443,63 @@ def format_compact_schema(schema: type[BaseModel]) -> str:
 
 
 class ModelRouter:
-    """Routes requests by role across ordered fallback chains with repair, retry, and audit logging."""
+    """Routes requests by role across ordered fallback chains with repair, retry, circuit breaker, and audit logging."""
 
     def __init__(
         self,
         config: AppConfig,
         client: OllamaClient,
         audit_callback: Callable[[dict[str, Any]], None] | None = None,
+        *,
+        circuit_breaker_seconds: float = 1800.0,
+        clock: Callable[[], float] = time.monotonic,
     ):
         self.config = config
         self.client = client
         self.audit_callback = audit_callback
+        self.circuit_breaker_seconds = circuit_breaker_seconds
+        self._clock = clock
+        self._circuit_open_until: dict[str, float] = {}
+        self._last_model: str | None = None
+
+    def _is_circuit_open(self, model: str) -> bool:
+        until = self._circuit_open_until.get(model)
+        if until is None:
+            return False
+        if self._clock() < until:
+            return True
+        del self._circuit_open_until[model]
+        return False
+
+    def _trip_circuit(self, model: str, reason: str) -> None:
+        if self.circuit_breaker_seconds <= 0:
+            return
+        if model not in self._circuit_open_until:
+            self._circuit_open_until[model] = self._clock() + self.circuit_breaker_seconds
+            logger.warning(
+                "Circuit breaker opened for '%s' for %.0fs due to auth/billing error: %s",
+                model,
+                self.circuit_breaker_seconds,
+                reason,
+            )
+            self._emit_audit(
+                {
+                    "event": "circuit_breaker_opened",
+                    "model": model,
+                    "ttl_seconds": self.circuit_breaker_seconds,
+                    "reason": reason[:300],
+                }
+            )
+
+    def _record_swap_fields(self, model: str, load_duration_ms: float) -> dict[str, Any]:
+        prev = self._last_model
+        swapped = bool(prev and prev != model)
+        self._last_model = model
+        return {
+            "load_duration_ms": load_duration_ms,
+            "model_swapped": swapped,
+            **({"swapped_from": prev} if swapped else {}),
+        }
 
     def get_chain(self, role: str, override_models: list[str] | None = None) -> list[str]:
         raw_chain = override_models if override_models is not None else self.config.models.roles.get(role, [])
@@ -483,6 +532,9 @@ class ModelRouter:
         errors: list[tuple[str, str]] = []
 
         for model in chain:
+            if self._is_circuit_open(model):
+                errors.append((model, "skipped (circuit breaker open)"))
+                continue
             attempt_messages = list(messages)
             for repair_attempt in range(2):  # Initial try + 1 repair retry on malformed tool calls
                 try:
@@ -493,6 +545,7 @@ class ModelRouter:
                         response_format=response_format,
                         temperature=temperature,
                     )
+                    swap_info = self._record_swap_fields(model, resp.load_duration_ms)
                     self._emit_audit(
                         {
                             "event": "model_call",
@@ -501,6 +554,7 @@ class ModelRouter:
                             "success": True,
                             "tokens": resp.total_tokens,
                             "latency_ms": resp.latency_ms,
+                            **swap_info,
                             "tool_calls": [tc.model_dump() for tc in resp.tool_calls],
                             "content_preview": resp.content[:500],
                         }
@@ -532,7 +586,21 @@ class ModelRouter:
                         continue
                     errors.append((model, str(exc)))
                     break
-                except (ModelAuthError, OllamaConnectionError, OllamaError) as exc:
+                except ModelAuthError as exc:
+                    self._trip_circuit(model, str(exc))
+                    self._emit_audit(
+                        {
+                            "event": "model_call",
+                            "role": role,
+                            "model": model,
+                            "success": False,
+                            "error_type": type(exc).__name__,
+                            "error": str(exc),
+                        }
+                    )
+                    errors.append((model, str(exc)))
+                    break
+                except (OllamaConnectionError, OllamaError) as exc:
                     logger.warning("Model %s failed for role '%s': %s. Falling back...", model, role, exc)
                     self._emit_audit(
                         {
@@ -582,6 +650,9 @@ class ModelRouter:
             )
 
         for model in chain:
+            if self._is_circuit_open(model):
+                errors.append((model, "skipped (circuit breaker open)"))
+                continue
             attempt_messages = list(base_messages)
             for repair_attempt in range(2):
                 t0 = time.perf_counter()
@@ -592,7 +663,24 @@ class ModelRouter:
                         response_format="json",
                         temperature=temperature,
                     )
-                except (ModelAuthError, OllamaConnectionError, OllamaError) as exc:
+                except ModelAuthError as exc:
+                    elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+                    self._trip_circuit(model, str(exc))
+                    self._emit_audit(
+                        {
+                            "event": "model_call",
+                            "role": role,
+                            "model": model,
+                            "success": False,
+                            "schema": schema.__name__,
+                            "latency_ms": elapsed_ms,
+                            "error_type": type(exc).__name__,
+                            "error": str(exc),
+                        }
+                    )
+                    errors.append((model, str(exc)))
+                    break
+                except (OllamaConnectionError, OllamaError) as exc:
                     elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
                     logger.warning("Structured call on %s failed for role '%s': %s", model, role, exc)
                     self._emit_audit(
@@ -613,6 +701,7 @@ class ModelRouter:
                 try:
                     parsed = repair_json(resp.content)
                     validated = schema.model_validate(parsed)
+                    swap_info = self._record_swap_fields(model, resp.load_duration_ms)
                     self._emit_audit(
                         {
                             "event": "model_call",
@@ -622,6 +711,7 @@ class ModelRouter:
                             "schema": schema.__name__,
                             "tokens": resp.total_tokens,
                             "latency_ms": resp.latency_ms,
+                            **swap_info,
                         }
                     )
                     return validated, resp
