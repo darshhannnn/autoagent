@@ -910,3 +910,47 @@ def test_agent_runs_checks_early_and_replans_with_actual_vs_expected_without_cri
     assert len(replan_prompts) == 1
     assert "WRONG_OUTPUT" in replan_prompts[0]
     assert "EXPECTED_42" in replan_prompts[0]
+
+
+def test_executor_prompt_shows_expected_check_outputs_and_forbids_self_judging(tmp_path: Path):
+    cfg = make_config(tmp_path)
+    (cfg.workspace_path / "app.py").write_text("print('hello: 3')\n", encoding="utf-8")
+    plan = Plan(
+        goal="Run app.py",
+        success_criteria=["app.py prints hello: 3"],
+        steps=[PlanStep(id=1, description="Run app.py")],
+        runnable_checks=[
+            RunnableCheck(
+                criterion="app.py prints hello: 3",
+                command="python app.py",
+                expected_exit_code=0,
+                expected_output_contains=["hello: 3"],
+            )
+        ],
+    )
+    router = ScriptedRouter(
+        cfg,
+        {
+            "planner": [plan],
+            "executor": [
+                ModelResponse(
+                    model="mock-exec",
+                    tool_calls=[ToolCall(id="r1", name="run_shell", arguments={"command": "python app.py"})],
+                    total_tokens=5,
+                ),
+                ModelResponse(model="mock-exec", content="Output matched hello: 3.", total_tokens=5),
+            ],
+            "critic": [VerificationResult(passed=True, summary="Verified")],
+        },
+    )
+    agent = AutonomousAgent(cfg, router=router, registry=build_default_registry(cfg, include_extended=False))
+    res = agent.run("Run app.py so it prints hello: 3", task_id="task_exec_prompt")
+    assert res.status == TaskStatus.DONE
+
+    exec_calls = [msgs for role, msgs in router.calls if role == "executor"]
+    assert exec_calls
+    sys_msg = exec_calls[0][0]["content"]
+    user_msg = exec_calls[0][1]["content"]
+    assert "NEVER decide on your own whether CLI or script output" in sys_msg
+    assert "Runnable Checks (Authoritative Expected Output)" in user_msg
+    assert "hello: 3" in user_msg

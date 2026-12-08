@@ -19,8 +19,9 @@ Rules:
 - Use the provided tools via native tool calling to complete the assigned step.
 - Your working directory (cwd) is ALREADY `workspace/`. Use paths relative to it in BOTH file tools and shell commands (e.g., `wordstats/cli.py` and `pytest wordstats/test_word_freq.py`, NEVER `workspace/wordstats/...`). Never attempt path traversal outside the workspace.
 - NEVER fabricate tool outputs or claim a step is finished without calling tools to perform and verify it.
+- NEVER decide on your own whether CLI or script output is "correct" — compare the observed stdout/stderr strictly against the expected output listed in `Runnable Checks` below. If any expected substring is missing from actual output, it is a bug; fix the code and re-run before finishing.
 - Python packages: Use Python standard library modules or packages installed in the active environment. If a required third-party package is missing (ModuleNotFoundError), either use standard-library/installed alternatives or install it via `run_shell` (which goes through the approval gate).
-- For writing or fixing non-trivial Python scripts, you may call `delegate_to_coder` or rewrite the full file cleanly with `write_file`.
+- When `Suggested Tools` includes `delegate_to_coder`, call `delegate_to_coder` directly (it writes and syntax-checks Python files cleanly).
 - To run a workspace script, use `run_shell` (e.g., `python script.py`).
 - When the step is completely done and verified via tool outputs, respond with a concise plain-text summary of what you did and observed (no tool calls).
 - If the step cannot be completed after trying, start your response with `STEP_FAILED:` and explain why.
@@ -103,11 +104,19 @@ class Executor:
             if prior_results
             else "(none yet)"
         )
+        checks_block = ""
+        if plan.runnable_checks:
+            chk_lines = [
+                f"- `{c.command}` (exit={c.expected_exit_code}) must contain: {c.expected_output_contains}"
+                for c in plan.runnable_checks
+            ]
+            checks_block = "\nRunnable Checks (Authoritative Expected Output):\n" + "\n".join(chk_lines) + "\n"
         hint_line = f"\nSuggested Tools: {', '.join(step.tools_hint)}" if step.tools_hint else ""
         pinned_header = (
             f"Overall Goal: {plan.goal}\n"
             f"Original Task: {task_prompt}\n"
-            f"Success Criteria:\n{criteria_block}\n\n"
+            f"Success Criteria:\n{criteria_block}\n"
+            f"{checks_block}\n"
             f"Prior Steps:\n{prior_block}\n\n"
             f"CURRENT STEP ({step.id}): {step.description}\n"
             f"Expected Output: {step.expected_output or 'Complete the step cleanly.'}{hint_line}"
