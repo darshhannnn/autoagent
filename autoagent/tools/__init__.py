@@ -390,6 +390,8 @@ class ToolRegistry:
                     audit_entry["requested_url"] = result.metadata["requested_url"]
                 if "final_url" in result.metadata:
                     audit_entry["final_url"] = result.metadata["final_url"]
+                if "source_summary" in result.metadata:
+                    audit_entry["source_summary"] = result.metadata["source_summary"]
                 if name == "fetch_url" and result.success:
                     full_text = str(result.metadata.get("full_text") or result.output or "")
                     if full_text:

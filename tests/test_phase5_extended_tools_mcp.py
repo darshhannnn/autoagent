@@ -97,6 +97,20 @@ def test_web_search_and_fetch_url(monkeypatch: pytest.MonkeyPatch, tmp_path: Pat
         r2 = reg.execute("fetch_url", {"url": "https://example.com/article"}, ctx)
         assert r2.success
         assert "Hello World" in r2.output or "meaningful article" in r2.output
+        assert "notes.md" in r2.output
+        notes_file = ctx.workspace_root / "notes.md"
+        assert notes_file.exists()
+        notes_text = notes_file.read_text(encoding="utf-8")
+        assert "### Source: https://example.com/article" in notes_text
+        assert "- " in notes_text
+
+        # Binary PDF URLs are rejected cleanly instead of polluting notes.md with raw bytes
+        respx.get("https://example.com/doc.pdf").mock(
+            return_value=httpx.Response(200, headers={"content-type": "application/pdf"}, text="%PDF-1.7 binary")
+        )
+        r_pdf = reg.execute("fetch_url", {"url": "https://example.com/doc.pdf"}, ctx)
+        assert not r_pdf.success
+        assert "pdf" in r_pdf.error.lower()
 
 
 def test_browser_tools_mocked_and_sandboxed(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):

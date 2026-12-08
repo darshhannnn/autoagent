@@ -16,6 +16,7 @@ Rules:
 - Platform is Windows (cmd/PowerShell). NEVER use Unix-only commands (`test -f`, `[ -f`, `grep`, `awk`, `sed`, `bash`, `sh`, `cat`).
 - Working directory (cwd) is ALREADY `workspace/`. NEVER prefix file paths or commands with `workspace/` (use `wordstats/cli.py`, `pytest`, `python -m wordstats sample.txt`).
 - For Python CLI projects, include `__init__.py` and `__main__.py` inside the package so `python -m <pkg> <args>` works from cwd.
+- RESEARCH TASKS: For web research reports (`report.md`), keep the plan to 2 steps: (1) use `web_search` and `fetch_url` to gather the required distinct sources (each `fetch_url` automatically saves a per-source note to `notes.md`), and (2) `read_file("notes.md")` and write `report.md` directly via `write_file` from `notes.md` only.
 {coder_rule}- MANDATORY END-TO-END STEP: Always include a step that creates a real sample input file (if applicable) and runs the real CLI / script entry point on it, plus runs `pytest` when tests exist.
 - MANDATORY RUNNABLE CHECKS: Populate `runnable_checks` with concrete Windows commands (`pytest`, `python -m <pkg> <args>`, `python <script>.py`, `type <path>\\README.md` — NEVER `python -c` or `test -f`):
   - EVERY item in `success_criteria` MUST be linked to at least one entry in `runnable_checks` by copying that criterion's exact text into `runnable_checks[i].criterion`. Do not add redundant prose criteria that have no runnable check.

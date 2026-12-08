@@ -2,12 +2,89 @@
 
 from __future__ import annotations
 
+import re
+
 import httpx
 import trafilatura
 from ddgs import DDGS
 
 from autoagent.schemas import ToolResult
-from autoagent.tools import tool
+from autoagent.tools import ToolContext, tool
+
+_SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?])\s+")
+_INFO_FACT_RE = re.compile(
+    r"(?i)(\b\d+(?:\.\d+)?\s*(?:gb|mb|kb|tb|%|k\b|b\b|bit|bits|tok/s|tokens|ms|x)\b|"
+    r"\bq[2-8]_[0-9a-z_]+\b|\bfp(?:16|32)\b|\bint[48]\b|\bgguf\b|\bgptq\b|\bawq\b|\bvram\b|\bkv\s+cache\b|"
+    r"\b(?:ollama|llama\.cpp|vllm|llama|qwen|mistral|gemma|phi|deepseek|granite)\b)"
+)
+
+
+def extract_source_note(
+    url: str,
+    page_text: str,
+    *,
+    max_bullets: int = 8,
+    max_bullet_chars: int = 200,
+) -> tuple[str, str]:
+    """Extract a concise one-line description and 5-8 key factual bullets for notes.md."""
+    raw_lines = [line.strip() for line in page_text.splitlines() if line.strip()]
+    candidates: list[str] = []
+    for line in raw_lines:
+        # Skip markdown table borders, bare links, code fences, and tiny nav crumbs
+        if line.startswith(("|---", "```", "![", "[View ")):
+            continue
+        cleaned = re.sub(r"^[-*•]\s+", "", line).strip()
+        cleaned = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", cleaned)
+        cleaned = re.sub(r"\s+", " ", cleaned).strip()
+        if len(cleaned) < 20:
+            continue
+        if len(cleaned) > max_bullet_chars:
+            for sent in _SENTENCE_SPLIT_RE.split(cleaned):
+                s = sent.strip()
+                if 20 <= len(s) <= max_bullet_chars:
+                    candidates.append(s)
+                elif len(s) > max_bullet_chars:
+                    candidates.append(s[: max_bullet_chars - 3].rstrip() + "...")
+        else:
+            candidates.append(cleaned)
+
+    # Deduplicate near-identical lines preserving order
+    deduped: list[str] = []
+    seen_keys: set[str] = set()
+    for c in candidates:
+        key = re.sub(r"[^a-z0-9]+", "", c.lower())[:60]
+        if key and key not in seen_keys:
+            seen_keys.add(key)
+            deduped.append(c)
+
+    if not deduped:
+        fallback = re.sub(r"\s+", " ", page_text).strip()[:max_bullet_chars]
+        deduped = [fallback] if fallback else ["(no readable text extracted)"]
+
+    # Score candidates by factual density (numbers/units/technical terms + good length)
+    scored: list[tuple[int, int, str]] = []
+    for idx, text in enumerate(deduped):
+        fact_hits = len(_INFO_FACT_RE.findall(text))
+        len_bonus = 2 if 45 <= len(text) <= 190 else 0
+        early_bonus = 2 if idx < 5 else 0
+        score = fact_hits * 3 + len_bonus + early_bonus
+        scored.append((score, idx, text))
+
+    # Pick top max_bullets by score, then restore original reading order
+    top = sorted(sorted(scored, key=lambda x: (-x[0], x[1]))[:max_bullets], key=lambda x: x[1])
+    bullets = [text for _, _, text in top]
+
+    # One-line summary from first clean descriptive line
+    summary = deduped[0]
+    for c in deduped[:5]:
+        if len(c) >= 35 and not c.endswith(":"):
+            summary = c
+            break
+    if len(summary) > 130:
+        summary = summary[:127].rstrip(" ,;:") + "..."
+
+    note_block = f"### Source: {url}\n" + "\n".join(f"- {b}" for b in bullets) + "\n"
+    return summary, note_block
 
 
 @tool
@@ -47,12 +124,12 @@ def web_search(query: str, max_results: int = 5) -> ToolResult:
 
 
 @tool
-def fetch_url(url: str, max_chars: int = 4000) -> ToolResult:
-    """Fetch a URL over HTTP(S) and extract readable text using trafilatura (or raw text for JSON/plain text).
+def fetch_url(url: str, max_chars: int = 4000, ctx: ToolContext | None = None) -> ToolResult:
+    """Fetch a URL over HTTP(S), extract readable text, and append a concise per-source note (URL + 5-8 key facts) to notes.md.
 
     Args:
         url: The HTTP or HTTPS URL to fetch.
-        max_chars: Maximum characters to return to the model (default 4000).
+        max_chars: Maximum characters to return if no workspace context is available (default 4000).
     """
     if not url.startswith(("http://", "https://")):
         return ToolResult(tool_name="fetch_url", success=False, error="URL must start with http:// or https://")
@@ -70,6 +147,14 @@ def fetch_url(url: str, max_chars: int = 4000) -> ToolResult:
     content_type = resp.headers.get("content-type", "").lower()
     raw_text = resp.text
 
+    # Reject raw binary PDFs cleanly so the agent fetches a readable HTML page instead
+    if "application/pdf" in content_type or raw_text.lstrip().startswith("%PDF-"):
+        return ToolResult(
+            tool_name="fetch_url",
+            success=False,
+            error=f"URL {url} returned a binary PDF which cannot be parsed as plain text. Fetch a different HTML web page instead.",
+        )
+
     extracted: str | None = None
     if "html" in content_type or "<html" in raw_text[:500].lower():
         try:
@@ -78,19 +163,43 @@ def fetch_url(url: str, max_chars: int = 4000) -> ToolResult:
             extracted = None
 
     full_text = (extracted or raw_text).strip()
-    text = full_text
-    if len(text) > max_chars:
-        text = text[:max_chars] + f"\n... [truncated {len(text) - max_chars} chars]"
+    if not full_text:
+        return ToolResult(
+            tool_name="fetch_url",
+            success=False,
+            error=f"No readable text extracted from {url}. Fetch a different URL instead.",
+        )
+
+    final_url = str(resp.url)
+    source_summary, note_block = extract_source_note(final_url, full_text)
+
+    if ctx is not None:
+        notes_path = ctx.workspace_root / "notes.md"
+        existing_notes = notes_path.read_text(encoding="utf-8", errors="replace") if notes_path.exists() else ""
+        header_marker = f"### Source: {final_url}"
+        if header_marker not in existing_notes:
+            sep = "\n" if existing_notes and not existing_notes.endswith("\n\n") else ""
+            notes_path.write_text(existing_notes + sep + note_block + "\n", encoding="utf-8")
+            ctx.record_file_changed(notes_path)
+        output_text = (
+            f"Fetched {final_url} ({len(full_text)} chars extracted) and saved concise note to notes.md:\n\n"
+            f"{note_block}"
+        )
+    else:
+        output_text = full_text[:max_chars]
+        if len(full_text) > max_chars:
+            output_text += f"\n... [truncated {len(full_text) - max_chars} chars]"
 
     return ToolResult(
         tool_name="fetch_url",
         success=True,
-        output=text,
+        output=output_text,
         metadata={
             "status_code": resp.status_code,
             "requested_url": url,
-            "final_url": str(resp.url),
+            "final_url": final_url,
             "content_type": content_type,
+            "source_summary": source_summary,
             "full_text": full_text[:30000],
         },
     )
