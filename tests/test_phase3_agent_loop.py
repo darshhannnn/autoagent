@@ -1319,3 +1319,84 @@ def test_check_driven_completion_finishes_immediately_without_further_executor_t
     assert sum(1 for role, _ in router.calls if role == "executor") == 1
     assert sum(1 for role, _ in router.calls if role == "critic") == 0
     assert res.verification is not None and res.verification.passed is True
+
+
+def test_regression_guard_restores_best_snapshot_and_feeds_back_regressed_checks(tmp_path: Path):
+    """If an edit lowers check score, restore previous best snapshot, tell executor what regressed, and recover."""
+    cfg = make_config(tmp_path)
+    plan = Plan(
+        goal="Make part1.py print P1_OK and part2.py print P2_OK",
+        success_criteria=["part1.py prints P1_OK", "part2.py prints P2_OK"],
+        steps=[PlanStep(id=1, description="Write part1.py and part2.py")],
+        runnable_checks=[
+            RunnableCheck(
+                criterion="part1.py prints P1_OK",
+                command="python part1.py",
+                expected_exit_code=0,
+                expected_output_contains=["P1_OK"],
+            ),
+            RunnableCheck(
+                criterion="part2.py prints P2_OK",
+                command="python part2.py",
+                expected_exit_code=0,
+                expected_output_contains=["P2_OK"],
+            ),
+        ],
+    )
+    regression_feedback_seen: list[str] = []
+
+    def after_regression(messages: list[dict[str, Any]]) -> ModelResponse:
+        for m in messages:
+            content = str(m.get("content", ""))
+            if "REGRESSION GUARD:" in content:
+                regression_feedback_seen.append(content)
+        # Verify part1.py was ALREADY restored on disk before this turn!
+        assert "P1_OK" in (cfg.workspace_path / "part1.py").read_text(encoding="utf-8")
+        return ModelResponse(
+            model="mock-exec",
+            tool_calls=[
+                ToolCall(id="w3", name="write_file", arguments={"path": "part2.py", "content": "print('P2_OK')\n"})
+            ],
+            total_tokens=10,
+        )
+
+    router = ScriptedRouter(
+        cfg,
+        {
+            "planner": [plan],
+            "executor": [
+                # Turn 1: writes valid part1.py -> 1/2 checks pass -> best snapshot saved!
+                ModelResponse(
+                    model="mock-exec",
+                    tool_calls=[
+                        ToolCall(id="w1", name="write_file", arguments={"path": "part1.py", "content": "print('P1_OK')\n"})
+                    ],
+                    total_tokens=10,
+                ),
+                # Turn 2: bad edit breaks part1.py -> 0/2 checks pass -> regression guard MUST restore part1.py!
+                ModelResponse(
+                    model="mock-exec",
+                    tool_calls=[
+                        ToolCall(id="w2", name="write_file", arguments={"path": "part1.py", "content": "print('BROKEN')\n"})
+                    ],
+                    total_tokens=10,
+                ),
+                # Turn 3: sees regression feedback + restored part1.py, writes part2.py -> 2/2 pass -> DONE!
+                after_regression,
+            ],
+            "critic": [],
+        },
+    )
+
+    agent = AutonomousAgent(cfg, router=router, registry=build_default_registry(cfg, include_extended=False))
+    res = agent.run("Make part1.py print P1_OK and part2.py print P2_OK", task_id="task_regression_guard")
+
+    assert res.status == TaskStatus.DONE
+    assert regression_feedback_seen, "Executor must receive regression feedback"
+    assert "made things worse" in regression_feedback_seen[0]
+    assert "python part1.py" in regression_feedback_seen[0]
+    assert "P1_OK" in (cfg.workspace_path / "part1.py").read_text(encoding="utf-8")
+    assert "P2_OK" in (cfg.workspace_path / "part2.py").read_text(encoding="utf-8")
+    audit_path = cfg.data_path / "tasks" / "task_regression_guard" / "audit.jsonl"
+    events = [json.loads(line) for line in audit_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+    assert any(e.get("event") == "regression_restored" for e in events)

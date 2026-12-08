@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+import shutil
 from pathlib import Path
 from typing import Any
 
@@ -162,6 +163,122 @@ def execute_runnable_checks(
             )
         )
     return results
+
+
+_SNAPSHOT_SKIP_DIRS = frozenset({"__pycache__", ".pytest_cache", ".git", ".venv", "venv"})
+_PYTEST_PASSED_RE = re.compile(r"(\d+)\s+passed", re.IGNORECASE)
+
+
+def score_check_results(results: list[RunnableCheckResult]) -> tuple[int, int]:
+    """Return comparable check score (passing_checks_count, pytest_tests_passed_count)."""
+    passed_checks = sum(1 for r in results if r.passed and not r.unverified)
+    pytest_passed = 0
+    for r in results:
+        if "pytest" in r.command.lower():
+            m = _PYTEST_PASSED_RE.search(r.output_preview or "")
+            if m:
+                pytest_passed += int(m.group(1))
+    return (passed_checks, pytest_passed)
+
+
+class WorkspaceRegressionGuard:
+    """Tracks the best runnable-check score + workspace snapshot and reverts edits that regress checks."""
+
+    def __init__(self, workspace_root: Path, snapshot_dir: Path):
+        self.workspace_root = workspace_root.resolve()
+        self.snapshot_dir = snapshot_dir.resolve()
+        self.best_score: tuple[int, int] = (0, 0)
+        self.best_results: list[RunnableCheckResult] = []
+        self.has_snapshot: bool = False
+        self.regressions_detected: int = 0
+
+    def _save_snapshot(self) -> None:
+        if self.snapshot_dir.exists():
+            shutil.rmtree(self.snapshot_dir, ignore_errors=True)
+        self.snapshot_dir.mkdir(parents=True, exist_ok=True)
+        if not self.workspace_root.exists():
+            return
+        for fp in self.workspace_root.rglob("*"):
+            if not fp.is_file():
+                continue
+            rel = fp.relative_to(self.workspace_root)
+            if any(part in _SNAPSHOT_SKIP_DIRS for part in rel.parts):
+                continue
+            dest = self.snapshot_dir / rel
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(fp, dest)
+        self.has_snapshot = True
+
+    def _restore_snapshot(self) -> None:
+        if not self.has_snapshot or not self.snapshot_dir.exists():
+            return
+        # Remove current non-cache workspace files
+        if self.workspace_root.exists():
+            for fp in sorted(self.workspace_root.rglob("*"), reverse=True):
+                rel = fp.relative_to(self.workspace_root)
+                if any(part in _SNAPSHOT_SKIP_DIRS for part in rel.parts):
+                    continue
+                try:
+                    if fp.is_file():
+                        fp.unlink()
+                    elif fp.is_dir() and not any(fp.iterdir()):
+                        fp.rmdir()
+                except OSError:
+                    continue
+        # Copy snapshot files back into workspace
+        for fp in self.snapshot_dir.rglob("*"):
+            if not fp.is_file():
+                continue
+            rel = fp.relative_to(self.snapshot_dir)
+            dest = self.workspace_root / rel
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(fp, dest)
+
+    def evaluate(self, check_results: list[RunnableCheckResult], *, allow_revert: bool = True) -> tuple[bool, str]:
+        """Record new best score/snapshot or revert workspace if an edit regressed check score."""
+        if not check_results:
+            return False, ""
+        cur_score = score_check_results(check_results)
+
+        if cur_score > self.best_score:
+            self.best_score = cur_score
+            self.best_results = list(check_results)
+            self._save_snapshot()
+            return False, ""
+
+        if allow_revert and self.has_snapshot and cur_score < self.best_score:
+            self.regressions_detected += 1
+            prev_by_cmd = {r.command: r for r in self.best_results}
+            regressed_lines: list[str] = []
+            for r in check_results:
+                prev = prev_by_cmd.get(r.command)
+                if prev and prev.passed and not r.passed:
+                    regressed_lines.append(
+                        f"- `{r.command}` regressed from PASS to FAIL: {r.failure_reason or r.output_preview[:200]}"
+                    )
+                elif "pytest" in r.command.lower() and prev is not None:
+                    prev_m = _PYTEST_PASSED_RE.search(prev.output_preview or "")
+                    cur_m = _PYTEST_PASSED_RE.search(r.output_preview or "")
+                    prev_n = int(prev_m.group(1)) if prev_m else 0
+                    cur_n = int(cur_m.group(1)) if cur_m else 0
+                    if cur_n < prev_n:
+                        regressed_lines.append(
+                            f"- `{r.command}` pytest passed tests dropped from {prev_n} to {cur_n}"
+                        )
+            if not regressed_lines:
+                regressed_lines.append(
+                    f"- Check score dropped from {self.best_score[0]}/{len(check_results)} "
+                    f"to {cur_score[0]}/{len(check_results)}"
+                )
+            self._restore_snapshot()
+            diff_msg = (
+                f"that edit made things worse (checks regressed from {self.best_score[0]}/{len(check_results)} "
+                f"to {cur_score[0]}/{len(check_results)}; workspace restored to best snapshot):\n"
+                + "\n".join(regressed_lines)
+            )
+            return True, diff_msg
+
+        return False, ""
 
 
 class Verifier:

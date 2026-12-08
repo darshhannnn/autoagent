@@ -17,7 +17,7 @@ from autoagent.safety import (
 )
 from autoagent.schemas import Plan, PlanStep, RunnableCheck, RunnableCheckResult
 from autoagent.tools import ToolContext, ToolRegistry
-from autoagent.verifier import execute_runnable_checks
+from autoagent.verifier import WorkspaceRegressionGuard, execute_runnable_checks
 
 logger = logging.getLogger(__name__)
 
@@ -147,6 +147,7 @@ class Executor:
         budget: BudgetTracker,
         loop_detector: LoopDetector,
         on_event: Any | None = None,
+        regression_guard: WorkspaceRegressionGuard | None = None,
     ) -> StepExecutionOutcome:
         criteria_block = "\n".join(f"- {c}" for c in plan.success_criteria)
         prior_block = (
@@ -237,6 +238,7 @@ class Executor:
 
                 fallback_directive: str | None = None
                 should_run_auto_checks = False
+                mutated_in_turn = False
 
                 for tc in resp.tool_calls:
                     try:
@@ -381,6 +383,7 @@ class Executor:
                     if tool_res.success and plan.runnable_checks:
                         if tc.name in _MUTATING_TOOLS or bool(tool_res.files_changed):
                             should_run_auto_checks = True
+                            mutated_in_turn = True
                         elif tc.name == "run_shell" and _command_matches_any_check(
                             str(tc.arguments.get("command", "")), plan.runnable_checks
                         ):
@@ -433,6 +436,39 @@ class Executor:
                             checks_completed=True,
                             precomputed_checks=auto_results,
                         )
+                    if regression_guard is not None:
+                        regressed, diff_msg = regression_guard.evaluate(auto_results, allow_revert=mutated_in_turn)
+                        if regressed:
+                            last_tool_failed = True
+                            recorded_calls.append(
+                                {
+                                    "tool": "regression_guard",
+                                    "arguments": {},
+                                    "success": False,
+                                    "output": "",
+                                    "error": diff_msg,
+                                }
+                            )
+                            if ctx.audit_logger is not None:
+                                ctx.audit_logger.log(
+                                    {
+                                        "event": "regression_restored",
+                                        "step_id": step.id,
+                                        "detail": diff_msg,
+                                        "regressions_detected": regression_guard.regressions_detected,
+                                    }
+                                )
+                            if on_event:
+                                on_event("regression_restored", {"step_id": step.id, "detail": diff_msg})
+                            messages.append(
+                                {
+                                    "role": "user",
+                                    "content": (
+                                        f"REGRESSION GUARD: {diff_msg}\n"
+                                        "This counts as a failed attempt. Fix only the failing check(s) without breaking previously passing checks."
+                                    ),
+                                }
+                            )
 
                 if fallback_directive:
                     messages.append({"role": "user", "content": fallback_directive})

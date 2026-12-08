@@ -16,7 +16,7 @@ from autoagent.planner import Planner
 from autoagent.safety import AuditLogger, BudgetExceededError, BudgetTracker, LoopDetector, SafetyPolicy
 from autoagent.schemas import Plan, TaskStatus, VerificationResult, utc_now_iso
 from autoagent.tools import ToolContext, ToolRegistry, build_default_registry
-from autoagent.verifier import Verifier, execute_runnable_checks
+from autoagent.verifier import Verifier, WorkspaceRegressionGuard, execute_runnable_checks
 
 logger = logging.getLogger(__name__)
 
@@ -255,6 +255,7 @@ class AutonomousAgent:
         planner = Planner(self.router, tool_names=self.registry.names())
         executor = Executor(self.router, self.registry, context_manager=context_mgr)
         verifier = Verifier(self.router)
+        regression_guard = WorkspaceRegressionGuard(self.config.workspace_path, task_dir / "_best_snapshot")
 
         # Retrieve relevant lessons from memory if configured
         memories: list[str] = []
@@ -354,6 +355,7 @@ class AutonomousAgent:
                         budget=budget,
                         loop_detector=loop_detector,
                         on_event=self._emit,
+                        regression_guard=regression_guard,
                     )
 
                     entry = {
