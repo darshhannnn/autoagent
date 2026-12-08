@@ -13,6 +13,7 @@ from typing import Any, Callable
 from autoagent.agent import AgentRunResult, AutonomousAgent
 from autoagent.config import AppConfig
 from autoagent.queue import TaskQueue
+from autoagent.safety import cleanup_task_orphans
 from autoagent.schemas import ApprovalStatus, TaskRecord, TaskStatus
 
 logger = logging.getLogger(__name__)
@@ -163,6 +164,16 @@ class Scheduler:
                 on_event=handle_event,
             )
 
+        if checkpoint is not None:
+            cleaned_pids = cleanup_task_orphans(self.config.data_path, task.id)
+            if cleaned_pids:
+                self.queue.append_log(
+                    task.id,
+                    "orphans_cleaned",
+                    f"Terminated orphaned subprocess PID(s) before resuming task: {cleaned_pids}",
+                    payload={"pids": cleaned_pids},
+                )
+
         try:
             result = agent.run(
                 task.prompt,
@@ -200,6 +211,16 @@ class Scheduler:
     def recover_on_startup(self) -> list[str]:
         recovered = self.queue.recover_interrupted_tasks()
         if recovered:
+            for tid in recovered:
+                cleaned = cleanup_task_orphans(self.config.data_path, tid)
+                if cleaned:
+                    logger.warning("Cleaned up orphaned PID(s) %s for recovered task %s", cleaned, tid)
+                    self.queue.append_log(
+                        tid,
+                        "orphans_cleaned",
+                        f"Terminated orphaned subprocess PID(s) before re-running step: {cleaned}",
+                        payload={"pids": cleaned},
+                    )
             logger.warning("Recovered %d interrupted task(s): %s", len(recovered), ", ".join(recovered))
         return recovered
 

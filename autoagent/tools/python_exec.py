@@ -8,7 +8,7 @@ import sys
 import tempfile
 from pathlib import Path
 
-from autoagent.safety import build_scrubbed_env
+from autoagent.safety import build_scrubbed_env, kill_process_tree, register_task_pid, unregister_task_pid
 from autoagent.schemas import ToolResult
 from autoagent.tools import ToolContext, tool
 
@@ -47,16 +47,34 @@ def python_exec(code: str, timeout: int | None = None, ctx: ToolContext | None =
             tf.write(code)
             tmp_path = Path(tf.name)
 
-        proc = subprocess.run(
+        popen = subprocess.Popen(
             [sys.executable, str(tmp_path)],
             cwd=str(ctx.workspace_root.resolve()),
             env=env,
-            capture_output=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
             text=True,
             encoding="utf-8",
             errors="replace",
-            timeout=effective_timeout,
         )
+        register_task_pid(ctx.config.data_path, ctx.task_id, popen.pid)
+        try:
+            stdout, stderr = popen.communicate(timeout=effective_timeout)
+            proc = subprocess.CompletedProcess(
+                args=[sys.executable, str(tmp_path)],
+                returncode=popen.returncode,
+                stdout=stdout or "",
+                stderr=stderr or "",
+            )
+        except subprocess.TimeoutExpired:
+            kill_process_tree(popen.pid)
+            try:
+                popen.wait(timeout=3)
+            except Exception:
+                pass
+            raise
+        finally:
+            unregister_task_pid(ctx.config.data_path, ctx.task_id, popen.pid)
     except subprocess.TimeoutExpired:
         return ToolResult(
             tool_name="python_exec",

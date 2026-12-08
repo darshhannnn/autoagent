@@ -9,12 +9,53 @@ import sys
 import time
 from pathlib import Path
 
-from autoagent.safety import build_scrubbed_env
+from autoagent.safety import build_scrubbed_env, kill_process_tree, register_task_pid, unregister_task_pid
 from autoagent.schemas import ToolResult
 from autoagent.tools import ToolContext, tool
 
 _WALL_CLOCK = time.time
 _SLEEP_GAP_THRESHOLD_SECONDS = 120.0
+
+
+def _exec_subprocess(
+    exec_command: str,
+    *,
+    cwd: str,
+    env: dict[str, str],
+    timeout: float,
+    data_dir: Path,
+    task_id: str,
+) -> subprocess.CompletedProcess[str]:
+    """Run shell command via Popen while persisting its PID for crash-recovery orphan cleanup."""
+    proc = subprocess.Popen(
+        exec_command,
+        shell=True,
+        cwd=cwd,
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
+    register_task_pid(data_dir, task_id, proc.pid)
+    try:
+        stdout, stderr = proc.communicate(timeout=timeout)
+        return subprocess.CompletedProcess(
+            args=exec_command,
+            returncode=proc.returncode,
+            stdout=stdout or "",
+            stderr=stderr or "",
+        )
+    except subprocess.TimeoutExpired as exc:
+        kill_process_tree(proc.pid)
+        try:
+            proc.wait(timeout=3)
+        except Exception:
+            pass
+        raise exc
+    finally:
+        unregister_task_pid(data_dir, task_id, proc.pid)
 
 _LEADING_PYTEST_RE = re.compile(r"(?i)^\s*pytest(?:\.exe)?(?=\s|$)(.*)$")
 _PYTHON_M_PYTEST_RE = re.compile(r"(?i)^\s*(python3?(?:\.exe)?\s+-m\s+pytest)(?=\s|$)(.*)$")
@@ -80,16 +121,13 @@ def run_shell(command: str, timeout: int | None = None, ctx: ToolContext | None 
     for attempt in range(2):
         t_start = _WALL_CLOCK()
         try:
-            proc = subprocess.run(
+            proc = _exec_subprocess(
                 exec_command,
-                shell=True,
                 cwd=str(ctx.workspace_root.resolve()),
                 env=env,
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
                 timeout=effective_timeout,
+                data_dir=ctx.config.data_path,
+                task_id=ctx.task_id,
             )
             break
         except subprocess.TimeoutExpired as exc:

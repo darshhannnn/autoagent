@@ -624,3 +624,185 @@ workspace:
     r = runner.invoke(cli_app, ["cancel", tid, "--config", str(cfg_file)])
     assert r.exit_code == 0
     assert q.get_task(tid).status == TaskStatus.CANCELLED  # type: ignore[union-attr]
+
+
+def test_daemon_orphan_cleanup_kills_surviving_child_when_killed_without_tree_flag(tmp_path: Path):
+    """Live test: kill daemon WITHOUT /T during a slow script so child survives as orphan; recovery kills orphan before re-running."""
+    import os
+    import subprocess
+    import sys
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+
+    from autoagent.safety import is_pid_alive, kill_process_tree, task_pids_path
+
+    if sys.platform != "win32":
+        pytest.skip("Windows taskkill live orphan test")
+
+    state = {"calls": 0}
+
+    class OrphanMockOllama(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:
+            return
+
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length", "0"))
+            body = json.loads(self.rfile.read(length).decode("utf-8"))
+            messages = body.get("messages", [])
+            sys_txt = str(messages[0].get("content", "")) if messages else ""
+            has_tool_reply = any(m.get("role") == "tool" for m in messages)
+
+            if "Planner" in sys_txt:
+                content = json.dumps(
+                    {
+                        "goal": "Run slow_worker.py cleanly",
+                        "success_criteria": ["slow_worker finished"],
+                        "steps": [{"id": 1, "description": "Run slow_worker.py", "expected_output": "done"}],
+                        "runnable_checks": [],
+                    }
+                )
+                resp_obj: dict[str, Any] = {"message": {"role": "assistant", "content": content}, "prompt_eval_count": 5, "eval_count": 5}
+            elif "Critic/Verifier" in sys_txt:
+                content = json.dumps({"passed": True, "summary": "slow_worker finished after orphan cleanup"})
+                resp_obj = {"message": {"role": "assistant", "content": content}, "prompt_eval_count": 5, "eval_count": 5}
+            else:
+                if not has_tool_reply:
+                    state["calls"] += 1
+                    resp_obj = {
+                        "message": {
+                            "role": "assistant",
+                            "content": "",
+                            "tool_calls": [
+                                {
+                                    "id": f"sw_{state['calls']}",
+                                    "function": {"name": "run_shell", "arguments": {"command": "python slow_worker.py"}},
+                                }
+                            ],
+                        },
+                        "prompt_eval_count": 5,
+                        "eval_count": 5,
+                    }
+                else:
+                    resp_obj = {
+                        "message": {"role": "assistant", "content": "slow_worker.py completed."},
+                        "prompt_eval_count": 5,
+                        "eval_count": 5,
+                    }
+
+            data = json.dumps(resp_obj).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    # First run writes its own PID to orphan.pid and sleeps 60s; second run (after recovery) exits immediately!
+    (ws / "slow_worker.py").write_text(
+        "import os, pathlib, time\n"
+        "p = pathlib.Path('orphan.pid')\n"
+        "if not p.exists():\n"
+        "    p.write_text(str(os.getpid()), encoding='utf-8')\n"
+        "    time.sleep(60)\n"
+        "else:\n"
+        "    pathlib.Path('recovered.ok').write_text('OK', encoding='utf-8')\n"
+        "    print('RECOVERED_OK')\n",
+        encoding="utf-8",
+    )
+
+    server = HTTPServer(("127.0.0.1", 0), OrphanMockOllama)
+    port = server.server_address[1]
+    srv_thread = threading.Thread(target=server.serve_forever, daemon=True)
+    srv_thread.start()
+    orphan_pid = 0
+
+    try:
+        cfg_file = tmp_path / "config.yaml"
+        data_dir = tmp_path / "data"
+        cfg_file.write_text(
+            f"""
+ollama:
+  base_url: "http://127.0.0.1:{port}"
+  request_timeout_seconds: 30
+  max_retries: 1
+models:
+  roles:
+    planner: ["qwen3:8b"]
+    critic: ["qwen3:8b"]
+    executor: ["qwen3:8b"]
+    coder: ["qwen2.5-coder:7b"]
+    summarizer: ["gemma3:1b-it-qat"]
+workspace:
+  root: "{ws.as_posix()}"
+  data_dir: "{data_dir.as_posix()}"
+safety:
+  shell_allowlist:
+    - "python"
+scheduler:
+  poll_interval_seconds: 0.2
+  concurrency: 1
+""",
+            encoding="utf-8",
+        )
+
+        queue = TaskQueue(data_dir / "autoagent.db")
+        task = queue.add_task("Run slow_worker.py", task_id="orphan_live_test")
+
+        proc1 = subprocess.Popen(
+            [sys.executable, "-m", "autoagent.cli", "daemon", "--config", str(cfg_file), "--poll-interval", "0.2"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        try:
+            # Wait until slow_worker.py has written orphan.pid (meaning child process is actively running!)
+            deadline = time.monotonic() + 20
+            pid_file = ws / "orphan.pid"
+            while time.monotonic() < deadline and not pid_file.exists():
+                time.sleep(0.1)
+            assert pid_file.exists(), "slow_worker.py never started"
+            orphan_pid = int(pid_file.read_text(encoding="utf-8").strip())
+            assert is_pid_alive(orphan_pid), f"Expected slow_worker PID {orphan_pid} to be alive"
+            assert task_pids_path(data_dir, task.id).exists()
+
+            # Kill daemon WITHOUT /T so the child slow_worker.py survives as a true orphan!
+            subprocess.run(["taskkill", "/F", "/PID", str(proc1.pid)], check=True, capture_output=True)
+            proc1.wait(timeout=10)
+        finally:
+            if proc1.poll() is None:
+                kill_process_tree(proc1.pid)
+
+        time.sleep(0.5)
+        assert is_pid_alive(orphan_pid), f"Child PID {orphan_pid} should still be alive as an orphan after non-/T kill"
+
+        # Start Daemon 2 -> must clean up stored orphan PIDs via taskkill /F /T before re-running the step!
+        proc2 = subprocess.Popen(
+            [sys.executable, "-m", "autoagent.cli", "daemon", "--config", str(cfg_file), "--poll-interval", "0.2"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        try:
+            deadline = time.monotonic() + 25
+            final = None
+            while time.monotonic() < deadline:
+                cur = queue.get_task(task.id)
+                if cur and cur.status in (TaskStatus.DONE, TaskStatus.FAILED):
+                    final = cur
+                    break
+                time.sleep(0.2)
+            assert final is not None and final.status == TaskStatus.DONE, f"Unexpected recovered status: {final}"
+        finally:
+            kill_process_tree(proc2.pid)
+            try:
+                proc2.wait(timeout=5)
+            except Exception:
+                pass
+
+        # Orphan child MUST now be dead, orphans_cleaned logged, and step re-run succeeded!
+        assert not is_pid_alive(orphan_pid), f"Orphan PID {orphan_pid} was NOT terminated by daemon recovery!"
+        assert (ws / "recovered.ok").exists()
+        logs = queue.get_logs(task.id, limit=50)
+        assert any(e["event_type"] == "orphans_cleaned" for e in logs)
+    finally:
+        if orphan_pid > 0 and is_pid_alive(orphan_pid):
+            kill_process_tree(orphan_pid)
+        server.shutdown()

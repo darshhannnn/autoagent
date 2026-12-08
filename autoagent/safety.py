@@ -6,6 +6,9 @@ import hashlib
 import json
 import os
 import re
+import signal
+import subprocess
+import sys
 import threading
 import time
 from dataclasses import dataclass
@@ -267,6 +270,111 @@ class LoopDetector:
     def reset(self) -> None:
         self._counts.clear()
         self._last_ws_fp.clear()
+
+
+_PID_LOCK = threading.Lock()
+
+
+def task_pids_path(data_dir: Path, task_id: str) -> Path:
+    return data_dir / "tasks" / task_id / "pids.json"
+
+
+def register_task_pid(data_dir: Path, task_id: str, pid: int) -> None:
+    """Record an active subprocess PID for a task on disk so crash recovery can clean up orphans."""
+    path = task_pids_path(data_dir, task_id)
+    with _PID_LOCK:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        pids: list[int] = []
+        if path.exists():
+            try:
+                raw = json.loads(path.read_text(encoding="utf-8"))
+                if isinstance(raw, list):
+                    pids = [int(p) for p in raw if isinstance(p, int) or str(p).isdigit()]
+            except Exception:
+                pids = []
+        if int(pid) not in pids:
+            pids.append(int(pid))
+        path.write_text(json.dumps(pids), encoding="utf-8")
+
+
+def unregister_task_pid(data_dir: Path, task_id: str, pid: int) -> None:
+    """Remove a completed subprocess PID from the task's pids.json."""
+    path = task_pids_path(data_dir, task_id)
+    with _PID_LOCK:
+        if not path.exists():
+            return
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+            pids = [int(p) for p in raw if int(p) != int(pid)] if isinstance(raw, list) else []
+        except Exception:
+            pids = []
+        path.write_text(json.dumps(pids), encoding="utf-8")
+
+
+def is_pid_alive(pid: int) -> bool:
+    """Return True if a process with the given PID is currently running."""
+    if pid <= 0:
+        return False
+    if sys.platform == "win32":
+        try:
+            proc = subprocess.run(
+                ["tasklist", "/FI", f"PID eq {int(pid)}", "/NH"],
+                capture_output=True,
+                text=True,
+                timeout=5,
+            )
+            return str(int(pid)) in (proc.stdout or "")
+        except Exception:
+            return False
+    try:
+        os.kill(int(pid), 0)
+        return True
+    except OSError:
+        return False
+
+
+def kill_process_tree(pid: int) -> bool:
+    """Forcefully terminate a process and all its descendants (taskkill /F /T on Windows)."""
+    if pid <= 0 or int(pid) == os.getpid():
+        return False
+    if sys.platform == "win32":
+        try:
+            proc = subprocess.run(
+                ["taskkill", "/F", "/T", "/PID", str(int(pid))],
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            return proc.returncode == 0
+        except Exception:
+            return False
+    try:
+        os.kill(int(pid), signal.SIGKILL)
+        return True
+    except OSError:
+        return False
+
+
+def cleanup_task_orphans(data_dir: Path, task_id: str) -> list[int]:
+    """Terminate all stored subprocess PIDs for a recovered task before re-running its step."""
+    path = task_pids_path(data_dir, task_id)
+    with _PID_LOCK:
+        if not path.exists():
+            return []
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+            pids = [int(p) for p in raw if isinstance(p, int) or str(p).isdigit()] if isinstance(raw, list) else []
+        except Exception:
+            pids = []
+        path.write_text("[]", encoding="utf-8")
+
+    cleaned: list[int] = []
+    for pid in pids:
+        if pid == os.getpid():
+            continue
+        kill_process_tree(pid)
+        cleaned.append(pid)
+    return cleaned
 
 
 _SCRUBBED_ENV_ALLOWLIST = (

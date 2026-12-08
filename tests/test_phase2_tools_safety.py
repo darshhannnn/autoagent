@@ -448,7 +448,7 @@ def test_active_time_budget_ignores_clock_gaps_and_retries_post_gap_shell_timeou
             raise subprocess.TimeoutExpired(cmd="echo ok", timeout=60.0)
         return subprocess.CompletedProcess(args="echo ok", returncode=0, stdout="RECOVERED_AFTER_SLEEP\n", stderr="")
 
-    monkeypatch.setattr(subprocess, "run", fake_run)
+    monkeypatch.setattr(shell_mod, "_exec_subprocess", fake_run)
     res = reg.execute("run_shell", {"command": "echo ok"}, ctx)
     assert res.success, res.error
     assert "RECOVERED_AFTER_SLEEP" in res.output
