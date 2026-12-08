@@ -171,13 +171,16 @@ def _find_verbatim_overlap(
     *,
     min_words: int = 15,
 ) -> tuple[str, str] | None:
-    """Return (copied_phrase, source_url) if report_text shares >= min_words consecutive words with any fetched page."""
+    """Return (copied_phrase, source_url) if report body shares >= min_words consecutive words with any fetched page."""
     if not fetched_pages:
         return None
+    # Restrict verbatim check to report body (before framework-generated ## Sources)
+    m_src = re.search(r"(?im)^##\s+sources\s*$", report_text)
+    body = report_text[: m_src.start()] if m_src else report_text
     # Strip URLs and markdown heading lines from report prose before comparing
     prose_lines = [
         _URL_RE.sub(" ", line)
-        for line in report_text.splitlines()
+        for line in body.splitlines()
         if not line.lstrip().startswith("#")
     ]
     report_words = re.findall(r"[a-z0-9]+", "\n".join(prose_lines).lower())

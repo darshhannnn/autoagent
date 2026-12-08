@@ -112,6 +112,18 @@ def test_web_search_and_fetch_url(monkeypatch: pytest.MonkeyPatch, tmp_path: Pat
         assert not r_pdf.success
         assert "pdf" in r_pdf.error.lower()
 
+        # JS-redirect / parked HTML shells with no readable article text are rejected cleanly
+        respx.get("https://parked.example.com/lander").mock(
+            return_value=httpx.Response(
+                200,
+                headers={"content-type": "text/html"},
+                text='<!DOCTYPE html><html><head><script>window.onload=function(){window.location.href="/lander"}</script></head></html>',
+            )
+        )
+        r_js = reg.execute("fetch_url", {"url": "https://parked.example.com/lander"}, ctx)
+        assert not r_js.success
+        assert "no readable article text" in r_js.error.lower()
+
 
 def test_browser_tools_mocked_and_sandboxed(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
     ctx = make_ctx(tmp_path)

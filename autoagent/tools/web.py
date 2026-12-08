@@ -155,12 +155,28 @@ def fetch_url(url: str, max_chars: int = 4000, ctx: ToolContext | None = None) -
             error=f"URL {url} returned a binary PDF which cannot be parsed as plain text. Fetch a different HTML web page instead.",
         )
 
+    is_html = "html" in content_type or "<html" in raw_text[:500].lower() or "<!doctype html" in raw_text[:500].lower()
     extracted: str | None = None
-    if "html" in content_type or "<html" in raw_text[:500].lower():
+    if is_html:
         try:
             extracted = trafilatura.extract(raw_text, include_links=True, include_tables=True)
         except Exception:
             extracted = None
+        if not extracted or len(extracted.strip()) < 100:
+            # Strip HTML tags/scripts as fallback only if real readable prose remains; reject JS redirects & empty shells
+            no_scripts = re.sub(r"(?is)<(script|style|noscript)[^>]*>.*?</\1>", " ", raw_text)
+            plain = re.sub(r"(?s)<[^>]+>", " ", no_scripts)
+            plain = re.sub(r"\s+", " ", plain).strip()
+            if len(plain) < 250 and not extracted:
+                return ToolResult(
+                    tool_name="fetch_url",
+                    success=False,
+                    error=(
+                        f"URL {url} returned an empty HTML shell or JS redirect with no readable article text. "
+                        "Fetch a different URL from web_search instead."
+                    ),
+                )
+            extracted = extracted or plain
 
     full_text = (extracted or raw_text).strip()
     if not full_text:
