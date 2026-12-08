@@ -68,6 +68,8 @@ safety:
     - "echo"
     - "pwd"
     - "cd"
+    - "mkdir"
+    - "md"
     - "git status"
     - "git diff"
     - "git log"

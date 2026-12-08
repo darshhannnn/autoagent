@@ -151,6 +151,7 @@ class AutonomousAgent:
         context_manager_factory: Callable[[Path, ModelRouter], Any] | None = None,
         memory_store: Any | None = None,
         on_event: Callable[[str, dict[str, Any]], None] | None = None,
+        non_interactive: bool = False,
     ):
         self.config = config
         self.config.ensure_dirs()
@@ -162,6 +163,7 @@ class AutonomousAgent:
         self.context_manager_factory = context_manager_factory
         self.memory_store = memory_store
         self.on_event = on_event
+        self.non_interactive = non_interactive
 
     def close(self) -> None:
         if self._owns_client:
@@ -209,6 +211,7 @@ class AutonomousAgent:
             audit_logger=audit_logger,
             approval_callback=self.approval_callback,
             router=self.router,
+            non_interactive=self.non_interactive,
         )
 
         # Optional context manager (Phase 6)

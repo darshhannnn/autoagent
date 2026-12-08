@@ -30,6 +30,7 @@ class ToolContext:
     approval_callback: Callable[[str, str, str], bool] | None = None
     router: Any = None
     files_changed: list[str] = field(default_factory=list)
+    non_interactive: bool = False
 
     def request_approval(self, action_type: str, action_detail: str, reason: str) -> bool:
         """Request approval for a sensitive action. Fails safe (returns False) if no handler is configured."""

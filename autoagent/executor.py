@@ -13,19 +13,34 @@ from autoagent.tools import ToolContext, ToolRegistry
 
 logger = logging.getLogger(__name__)
 
-_EXECUTOR_SYSTEM = """You are the Executor for autoagent, an autonomous AI agent running inside a sandboxed workspace directory on Windows.
+_EXECUTOR_SYSTEM_BASE = """You are the Executor for autoagent, an autonomous AI agent running inside a sandboxed workspace directory on Windows.
 
 Rules:
 - Use the provided tools via native tool calling to complete the assigned step.
-- Your working directory (cwd) is ALREADY `workspace/`. Use paths relative to it in BOTH file tools and shell commands (e.g., `wordstats/cli.py` and `pytest wordstats/test_word_freq.py`, NEVER `workspace/wordstats/...`). Never attempt path traversal outside the workspace.
+- Your working directory (cwd) is ALREADY `workspace/`. Use paths relative to it in BOTH file tools and shell commands (e.g., `wordstats/cli.py` and `pytest`, NEVER `workspace/wordstats/...`). Never attempt path traversal outside the workspace.
+- `write_file` creates parent directories automatically — you do not need to call `mkdir` before writing a nested file like `tests/test_wordstats.py`.
 - NEVER fabricate tool outputs or claim a step is finished without calling tools to perform and verify it.
 - NEVER decide on your own whether CLI or script output is "correct" — compare the observed stdout/stderr strictly against the expected output listed in `Runnable Checks` below. If any expected substring is missing from actual output, it is a bug; fix the code and re-run before finishing.
 - Python packages: Use Python standard library modules or packages installed in the active environment. If a required third-party package is missing (ModuleNotFoundError), either use standard-library/installed alternatives or install it via `run_shell` (which goes through the approval gate).
-- When `Suggested Tools` includes `delegate_to_coder`, call `delegate_to_coder` directly (it writes and syntax-checks Python files cleanly).
-- To run a workspace script, use `run_shell` (e.g., `python script.py`).
+{coder_rule}- To run a workspace script, use `run_shell` (e.g., `python script.py`).
 - When the step is completely done and verified via tool outputs, respond with a concise plain-text summary of what you did and observed (no tool calls).
 - If the step cannot be completed after trying, start your response with `STEP_FAILED:` and explain why.
 """
+
+
+def build_executor_system_prompt(has_coder: bool) -> str:
+    """Build the executor system prompt, omitting delegate_to_coder completely when disabled."""
+    if has_coder:
+        coder_rule = (
+            "- When `Suggested Tools` includes `delegate_to_coder`, call `delegate_to_coder` directly "
+            "(it writes and syntax-checks Python files cleanly).\n"
+        )
+    else:
+        coder_rule = "- Write and edit files directly using `write_file` and `edit_file`.\n"
+    return _EXECUTOR_SYSTEM_BASE.format(coder_rule=coder_rule)
+
+
+_EXECUTOR_SYSTEM = build_executor_system_prompt(has_coder=True)
 
 
 @dataclass
@@ -111,7 +126,9 @@ class Executor:
                 for c in plan.runnable_checks
             ]
             checks_block = "\nRunnable Checks (Authoritative Expected Output):\n" + "\n".join(chk_lines) + "\n"
-        hint_line = f"\nSuggested Tools: {', '.join(step.tools_hint)}" if step.tools_hint else ""
+        has_coder = self.registry.get("delegate_to_coder") is not None
+        filtered_hints = [h for h in step.tools_hint if has_coder or h != "delegate_to_coder"]
+        hint_line = f"\nSuggested Tools: {', '.join(filtered_hints)}" if filtered_hints else ""
         pinned_header = (
             f"Overall Goal: {plan.goal}\n"
             f"Original Task: {task_prompt}\n"
@@ -123,7 +140,7 @@ class Executor:
         )
 
         messages: list[dict[str, Any]] = [
-            {"role": "system", "content": _EXECUTOR_SYSTEM},
+            {"role": "system", "content": build_executor_system_prompt(has_coder=has_coder)},
             {"role": "user", "content": pinned_header},
         ]
 
@@ -216,9 +233,10 @@ class Executor:
 
                     # Enforce (tool_name, target_path)-scoped fallback if disabled after repeated failures
                     if fail_key in disabled_tool_paths:
+                        alt_tools = "'write_file' for a full rewrite or 'delegate_to_coder'" if has_coder else "'write_file' for a full rewrite"
                         fallback_msg = (
                             f"Tool '{tc.name}' is disabled for '{target_path}' in this step after repeated failures. "
-                            f"Use 'write_file' for a full rewrite or 'delegate_to_coder' for '{target_path}' instead."
+                            f"Use {alt_tools} for '{target_path}' instead."
                         )
                         messages.append({"role": "tool", "name": tc.name, "content": f"ERROR: {fallback_msg}"})
                         last_tool_failed = True
@@ -239,14 +257,16 @@ class Executor:
                     if on_event:
                         on_event("tool_end", {"step_id": step.id, **call_entry})
 
-                    # Fail safe immediately when approval was required and denied/timed out,
-                    # EXCEPT for denied package installs where the agent can recover with stdlib/installed packages.
+                    # Handle approval denial:
+                    # - In non-interactive mode (or denied package installs), return a recoverable tool error
+                    #   so the executor can switch to safe workspace tools (e.g. write_file) instead of aborting.
+                    # - In interactive mode, an explicit user denial on a destructive command aborts safely.
                     if tool_res.metadata.get("approval_required") and not tool_res.metadata.get("approved"):
                         cmd_str = str(tc.arguments.get("command", "")).lower()
                         is_pkg_install = tc.name == "run_shell" and any(
                             tok in cmd_str for tok in ("pip install", "uv pip install", "uv install", "npm install")
                         )
-                        if not is_pkg_install:
+                        if not is_pkg_install and not ctx.non_interactive:
                             return StepExecutionOutcome(
                                 step_id=step.id,
                                 description=step.description,
@@ -257,15 +277,21 @@ class Executor:
                                 approval_denied=True,
                             )
                         last_tool_failed = True
+                        if is_pkg_install:
+                            guidance = (
+                                "Package installation was not approved. Do NOT attempt to install packages; "
+                                "instead solve this using Python standard library modules or packages already installed."
+                            )
+                        else:
+                            guidance = (
+                                "denied; use write_file, which creates parent directories automatically, "
+                                "or other safe workspace tools instead of retrying this restricted command."
+                            )
                         messages.append(
                             {
                                 "role": "tool",
                                 "name": tc.name,
-                                "content": (
-                                    f"ERROR: {tool_res.error}\n"
-                                    "Package installation was not approved. Do NOT attempt to install packages; "
-                                    "instead solve this using Python standard library modules or packages already installed."
-                                ),
+                                "content": f"ERROR: {tool_res.error}\n{guidance}",
                             }
                         )
                         continue

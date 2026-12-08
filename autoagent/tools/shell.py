@@ -14,6 +14,16 @@ from autoagent.tools import ToolContext, tool
 
 _LEADING_PYTEST_RE = re.compile(r"(?i)^\s*pytest(?:\.exe)?(?=\s|$)(.*)$")
 _PYTHON_M_PYTEST_RE = re.compile(r"(?i)^\s*(python3?(?:\.exe)?\s+-m\s+pytest)(?=\s|$)(.*)$")
+_UNIX_MKDIR_P_RE = re.compile(r"(?i)^\s*mkdir\s+-p\s+(.+)$")
+
+
+def normalize_shell_command(command: str) -> str:
+    """Normalize common cross-platform commands for Windows (pytest + mkdir -p)."""
+    cmd = normalize_pytest_command(command)
+    if m_mk := _UNIX_MKDIR_P_RE.match(cmd):
+        target = m_mk.group(1).strip().replace("/", "\\")
+        return f'if not exist {target} mkdir {target}'
+    return cmd
 
 
 def normalize_pytest_command(command: str) -> str:
@@ -60,7 +70,7 @@ def run_shell(command: str, timeout: int | None = None, ctx: ToolContext | None 
 
     effective_timeout = float(timeout) if timeout is not None else ctx.config.safety.shell_timeout_seconds
     env = build_scrubbed_env(Path(sys.executable).resolve().parent, workspace_root=ctx.workspace_root)
-    exec_command = normalize_pytest_command(command)
+    exec_command = normalize_shell_command(command)
 
     try:
         proc = subprocess.run(

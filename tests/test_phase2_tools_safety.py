@@ -182,6 +182,20 @@ def test_shell_safety_allowlist_and_rm_rf_requires_approval(env):
     assert "hello_world" in r.output
     assert len(approvals_seen) == 0
 
+    # mkdir inside workspace is allowed without approval (and mkdir -p normalizes cleanly on Windows)
+    r_mk = reg.execute("run_shell", {"command": "mkdir -p nested_dir/sub"}, ctx)
+    assert r_mk.success, r_mk.error
+    assert (ws / "nested_dir" / "sub").is_dir()
+    assert not (ws / "-p").exists()
+    assert len(approvals_seen) == 0
+
+    # mkdir outside workspace still triggers approval
+    r_mk_out = reg.execute("run_shell", {"command": "mkdir ../outside_dir"}, ctx)
+    assert not r_mk_out.success
+    assert "Approval required" in r_mk_out.error
+    assert len(approvals_seen) == 1
+    approvals_seen.clear()
+
     # rm -rf and Windows destructive equivalents all trigger approval and do NOT execute when denied
     for destructive_cmd in (
         "rm -rf important.txt",

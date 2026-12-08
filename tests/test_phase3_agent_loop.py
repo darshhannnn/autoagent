@@ -1172,3 +1172,85 @@ def test_critic_prompt_is_trimmed_and_logs_size_and_latency(tmp_path: Path):
     assert len(critic_audit) == 1
     assert critic_audit[0]["prompt_chars"] > 0
     assert "latency_ms" in critic_audit[0]
+
+
+def test_no_coder_omits_delegate_from_prompts_and_non_interactive_denial_recovers(tmp_path: Path):
+    """With enable_delegate_to_coder=False, delegate_to_coder is absent from prompts; non-interactive denial returns recoverable tool error."""
+    from autoagent.config import load_config
+
+    cfg = load_config()
+    assert "mkdir" in cfg.safety.shell_allowlist
+    cfg.workspace.root = str(tmp_path / "workspace")
+    cfg.workspace.data_dir = str(tmp_path / "data")
+    cfg.tools.enable_delegate_to_coder = False
+    cfg.ensure_dirs()
+
+    plan = Plan(
+        goal="Create tests/test_ok.py",
+        success_criteria=["pytest passes"],
+        steps=[PlanStep(id=1, description="Write tests/test_ok.py", tools_hint=["delegate_to_coder", "write_file"])],
+        runnable_checks=[
+            RunnableCheck(
+                criterion="pytest passes",
+                command="pytest",
+                expected_exit_code=0,
+                expected_output_contains=["1 passed"],
+            )
+        ],
+    )
+    tool_error_seen: list[str] = []
+
+    def recover_after_denial(messages: list[dict[str, Any]]) -> ModelResponse:
+        for m in messages:
+            if m.get("role") == "tool" and "denied; use write_file" in str(m.get("content", "")):
+                tool_error_seen.append(str(m["content"]))
+        return ModelResponse(
+            model="mock-exec",
+            tool_calls=[
+                ToolCall(
+                    id="w1",
+                    name="write_file",
+                    arguments={"path": "tests/test_ok.py", "content": "def test_one():\n    assert 1 == 1\n"},
+                )
+            ],
+            total_tokens=10,
+        )
+
+    router = ScriptedRouter(
+        cfg,
+        {
+            "planner": [plan],
+            "executor": [
+                # Restricted command triggers approval denial -> in non_interactive mode, must NOT abort!
+                ModelResponse(
+                    model="mock-exec",
+                    tool_calls=[ToolCall(id="d1", name="run_shell", arguments={"command": "rm -rf old_dir"})],
+                    total_tokens=10,
+                ),
+                recover_after_denial,
+                ModelResponse(model="mock-exec", content="Created tests/test_ok.py via write_file.", total_tokens=10),
+            ],
+        },
+    )
+
+    reg = build_default_registry(cfg, include_extended=True)
+    assert "delegate_to_coder" not in reg.names()
+    agent = AutonomousAgent(
+        cfg,
+        router=router,
+        registry=reg,
+        approval_callback=lambda *_: False,
+        non_interactive=True,
+    )
+    res = agent.run("Create tests/test_ok.py with 1 pytest test", task_id="task_no_coder_recover")
+
+    assert res.status == TaskStatus.DONE
+    assert tool_error_seen, "Executor should receive recoverable denial guidance mentioning write_file"
+    assert "creates parent directories" in tool_error_seen[0]
+
+    # Verify delegate_to_coder does not appear in planner or executor prompts when disabled
+    planner_calls = [msgs for role, msgs in router.calls if role == "planner"]
+    exec_calls = [msgs for role, msgs in router.calls if role == "executor"]
+    assert "delegate_to_coder" not in planner_calls[0][0]["content"]
+    assert "delegate_to_coder" not in exec_calls[0][0]["content"]
+    assert "delegate_to_coder" not in exec_calls[0][1]["content"]

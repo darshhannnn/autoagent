@@ -9,15 +9,14 @@ from typing import Any
 from autoagent.models import ModelRouter
 from autoagent.schemas import Plan
 
-_PLANNER_SYSTEM = """You are the Planner for autoagent on Windows 11 (cmd/PowerShell).
+_PLANNER_SYSTEM_BASE = """You are the Planner for autoagent on Windows 11 (cmd/PowerShell).
 Output a concise JSON plan (2 to 6 steps) with explicit `success_criteria` and executable `runnable_checks`.
 
 Rules:
 - Platform is Windows (cmd/PowerShell). NEVER use Unix-only commands (`test -f`, `[ -f`, `grep`, `awk`, `sed`, `bash`, `sh`, `cat`).
 - Working directory (cwd) is ALREADY `workspace/`. NEVER prefix file paths or commands with `workspace/` (use `wordstats/cli.py`, `pytest`, `python -m wordstats sample.txt`).
 - For Python CLI projects, include `__init__.py` and `__main__.py` inside the package so `python -m <pkg> <args>` works from cwd.
-- For all Python code-writing or code-fixing steps (modules, CLIs, pytest tests, scripts), set `tools_hint` to `["delegate_to_coder"]` so the specialized coder writes and syntax-checks the files directly.
-- MANDATORY END-TO-END STEP: Always include a step that creates a real sample input file (if applicable) and runs the real CLI / script entry point on it, plus runs `pytest` when tests exist.
+{coder_rule}- MANDATORY END-TO-END STEP: Always include a step that creates a real sample input file (if applicable) and runs the real CLI / script entry point on it, plus runs `pytest` when tests exist.
 - MANDATORY RUNNABLE CHECKS: Populate `runnable_checks` with concrete Windows commands (`pytest`, `python -m <pkg> <args>`, `python <script>.py`, `type <path>\\README.md` — NEVER `python -c` or `test -f`):
   - EVERY item in `success_criteria` MUST be linked to at least one entry in `runnable_checks` by copying that criterion's exact text into `runnable_checks[i].criterion`. Do not add redundant prose criteria that have no runnable check.
   - `expected_output_contains` MUST ONLY copy exact expected strings from the user's prompt OR use structural tokens (`"passed"`, `"5 passed"`, `"README"`, `"usage"`). NEVER invent expected output strings that are not in the user's prompt!
@@ -27,6 +26,20 @@ Rules:
   - If the prompt mentions a README: include a structural Windows check `type README.md` (or `type <pkg>\\README.md`) with `expected_output_contains: ["#"]` or `[]` (checks file exists and is non-empty — NEVER require the literal filename `"README.md"` or `"README"` inside the README's text!).
 - Only reference tools from the available tools list.
 """
+
+
+def build_planner_system_prompt(has_coder: bool) -> str:
+    if has_coder:
+        coder_rule = (
+            "- For all Python code-writing or code-fixing steps (modules, CLIs, pytest tests, scripts), "
+            'set `tools_hint` to `["delegate_to_coder"]` so the specialized coder writes and syntax-checks the files directly.\n'
+        )
+    else:
+        coder_rule = '- For code-writing steps, set `tools_hint` to `["write_file"]` (creates parent directories automatically).\n'
+    return _PLANNER_SYSTEM_BASE.format(coder_rule=coder_rule)
+
+
+_PLANNER_SYSTEM = build_planner_system_prompt(has_coder=True)
 
 _UNIX_ONLY_CMD_RE = re.compile(
     r"(?i)(?:^|[;&|]\s*)(?:test\s+-[a-z]|\[+\s+-[a-z]|bash\b|sh\s+-c|grep\b|awk\b|sed\b|cat\b|touch\b|chmod\b)"
@@ -245,8 +258,10 @@ _NON_CODE_ONLY_RE = re.compile(r"(?i)^\s*(run|execute|verify)\b|\b(readme\.md|sa
 
 
 def apply_coder_tool_hints(plan: Plan, available_tools: list[str]) -> Plan:
-    """Ensure code-writing steps hint `delegate_to_coder` when available."""
+    """Ensure code-writing steps hint `delegate_to_coder` when available, or strip it when disabled."""
     if "delegate_to_coder" not in available_tools:
+        for step in plan.steps:
+            step.tools_hint = [t for t in step.tools_hint if t != "delegate_to_coder"]
         return plan
     for step in plan.steps:
         desc = step.description.strip()
@@ -332,8 +347,9 @@ class Planner:
             parts.append(f"\nRelevant lessons from past tasks:\n{mem_block}")
         parts.append("\nCreate the execution plan now as JSON.")
 
+        has_coder = (not self.tool_names) or ("delegate_to_coder" in self.tool_names)
         messages = [
-            {"role": "system", "content": _PLANNER_SYSTEM},
+            {"role": "system", "content": build_planner_system_prompt(has_coder=has_coder)},
             {"role": "user", "content": "\n".join(parts)},
         ]
         return self._plan_with_check_validation(messages, task_prompt, mode="create_plan", temperature=0.1)
@@ -368,8 +384,9 @@ class Planner:
             "Do not redo steps whose outputs already exist and are valid unless they need fixing."
         )
 
+        has_coder = (not self.tool_names) or ("delegate_to_coder" in self.tool_names)
         messages = [
-            {"role": "system", "content": _PLANNER_SYSTEM},
+            {"role": "system", "content": build_planner_system_prompt(has_coder=has_coder)},
             {"role": "user", "content": "\n".join(parts)},
         ]
         return self._plan_with_check_validation(messages, task_prompt, mode="replan", temperature=0.2)

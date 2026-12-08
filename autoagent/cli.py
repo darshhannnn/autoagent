@@ -155,6 +155,7 @@ def cmd_run(
         approval_callback=approval_cb,
         memory_store=memory_store,
         on_event=on_event,
+        non_interactive=no_interactive,
     )
     try:
         res = agent.run(
