@@ -26,12 +26,55 @@ Guidelines:
 """
 
 
+def compact_step_results(step_results: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Strip bulky tool arguments and file bodies from step results before replanning."""
+    compact: list[dict[str, Any]] = []
+    for sr in step_results:
+        tools_summary: list[dict[str, Any]] = []
+        for tc in sr.get("tool_calls") or []:
+            if not isinstance(tc, dict):
+                continue
+            entry: dict[str, Any] = {
+                "tool": tc.get("tool", ""),
+                "success": bool(tc.get("success", False)),
+            }
+            if tc.get("error"):
+                entry["error"] = str(tc["error"])[:140]
+            tools_summary.append(entry)
+        item: dict[str, Any] = {
+            "step_id": sr.get("step_id"),
+            "description": str(sr.get("description", ""))[:140],
+            "status": sr.get("status", "unknown"),
+        }
+        if sr.get("summary"):
+            item["summary"] = str(sr["summary"])[:200]
+        if sr.get("error"):
+            item["error"] = str(sr["error"])[:200]
+        if tools_summary:
+            item["tools"] = tools_summary
+        compact.append(item)
+    return compact
+
+
 class Planner:
     """Generates and revises structured Plans via the 'planner' model role."""
 
     def __init__(self, router: ModelRouter, tool_names: list[str] | None = None):
         self.router = router
         self.tool_names = tool_names or []
+
+    def _log_planner_latency(self, mode: str, model: str, latency_ms: float, tokens: int, plan: Plan) -> None:
+        self.router._emit_audit(
+            {
+                "event": "planner_latency",
+                "mode": mode,
+                "model": model,
+                "latency_ms": latency_ms,
+                "tokens": tokens,
+                "steps": len(plan.steps),
+                "runnable_checks": len(plan.runnable_checks),
+            }
+        )
 
     def create_plan(
         self,
@@ -57,6 +100,7 @@ class Planner:
             {"role": "user", "content": "\n".join(parts)},
         ]
         plan, resp = self.router.chat_structured("planner", messages, Plan, temperature=0.1)
+        self._log_planner_latency("create_plan", resp.model, resp.latency_ms, resp.total_tokens, plan)
         return plan, resp.total_tokens
 
     def replan(
@@ -70,12 +114,14 @@ class Planner:
         workspace_listing: str = "",
     ) -> tuple[Plan, int]:
         tools_str = ", ".join(self.tool_names) if self.tool_names else "standard file, shell, python, and web tools"
+        compact_results = compact_step_results(step_results)
+        prev_steps_compact = [{"id": s.id, "description": s.description[:120]} for s in previous_plan.steps]
         parts = [
             f"Original Task:\n{task_prompt}",
             f"\nAvailable tools: {tools_str}",
-            f"\nPrevious Plan:\n{previous_plan.model_dump_json(indent=2)}",
-            f"\nCompleted/Attempted Step Results:\n{json.dumps(step_results, indent=2, default=str)}",
-            f"\nReason Replanning Was Triggered:\n{failure_reason}",
+            f"\nPrevious Steps:\n{json.dumps(prev_steps_compact, separators=(',', ':'))}",
+            f"\nStep Results (compact):\n{json.dumps(compact_results, separators=(',', ':'))}",
+            f"\nReason Replanning Was Triggered:\n{failure_reason[:400]}",
         ]
         if workspace_listing:
             parts.append(f"\nCurrent workspace contents:\n{workspace_listing}")
@@ -92,4 +138,5 @@ class Planner:
             {"role": "user", "content": "\n".join(parts)},
         ]
         plan, resp = self.router.chat_structured("planner", messages, Plan, temperature=0.2)
+        self._log_planner_latency("replan", resp.model, resp.latency_ms, resp.total_tokens, plan)
         return plan, resp.total_tokens

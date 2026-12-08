@@ -238,3 +238,42 @@ def test_router_exhausted_raises():
     with pytest.raises(ModelExhaustedError):
         router.chat("summarizer", [{"role": "user", "content": "hi"}])
     client.close()
+
+
+@respx.mock
+def test_think_false_applies_to_planner_and_critic_and_schema_is_slim():
+    from autoagent.models import format_compact_schema
+    from autoagent.schemas import VerificationResult
+
+    cfg = AppConfig()
+    cfg.models.roles["planner"] = ["qwen3:8b"]
+    cfg.models.roles["critic"] = ["qwen3:8b"]
+    seen_payloads: list[dict] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        seen_payloads.append(body)
+        if len(seen_payloads) == 1:
+            content = json.dumps(
+                {"goal": "g", "success_criteria": ["c"], "steps": [{"id": 1, "description": "s"}]}
+            )
+        else:
+            content = json.dumps({"passed": True, "summary": "ok"})
+        return httpx.Response(200, json={"message": {"role": "assistant", "content": content}})
+
+    respx.post("http://127.0.0.1:11434/api/chat").mock(side_effect=handler)
+
+    client = OllamaClient(cfg, sleep_fn=lambda _: None)
+    router = ModelRouter(cfg, client)
+    router.chat_structured("planner", [{"role": "user", "content": "plan"}], Plan)
+    router.chat_structured("critic", [{"role": "user", "content": "verify"}], VerificationResult)
+    client.close()
+
+    assert len(seen_payloads) == 2
+    assert seen_payloads[0].get("think") is False
+    assert seen_payloads[1].get("think") is False
+    # Verify slim schema strips noisy "title" metadata and is smaller than raw indented schema
+    raw_len = len(json.dumps(Plan.model_json_schema(), indent=2))
+    slim_str = format_compact_schema(Plan)
+    assert '"title"' not in slim_str
+    assert len(slim_str) < raw_len * 0.7

@@ -425,6 +425,20 @@ class OllamaClient:
         raise last_exc
 
 
+def _slim_schema(obj: Any) -> Any:
+    """Recursively strip verbose metadata keys (like 'title') from Pydantic JSON schemas."""
+    if isinstance(obj, dict):
+        return {k: _slim_schema(v) for k, v in obj.items() if k not in ("title", "additionalProperties")}
+    if isinstance(obj, list):
+        return [_slim_schema(v) for v in obj]
+    return obj
+
+
+def format_compact_schema(schema: type[BaseModel]) -> str:
+    """Serialize a Pydantic schema compactly to minimize local-LLM prompt tokens."""
+    return json.dumps(_slim_schema(schema.model_json_schema()), separators=(",", ":"))
+
+
 class ModelRouter:
     """Routes requests by role across ordered fallback chains with repair, retry, and audit logging."""
 
@@ -547,7 +561,7 @@ class ModelRouter:
         """Call a role and validate its JSON response against a Pydantic schema, with repair/retry/fallback."""
         chain = self.get_chain(role, override_models=override_models)
         errors: list[tuple[str, str]] = []
-        schema_json = json.dumps(schema.model_json_schema(), indent=2)
+        schema_json = format_compact_schema(schema)
 
         base_messages = list(messages)
         if base_messages and base_messages[0].get("role") == "system":
@@ -570,6 +584,7 @@ class ModelRouter:
         for model in chain:
             attempt_messages = list(base_messages)
             for repair_attempt in range(2):
+                t0 = time.perf_counter()
                 try:
                     resp = self.client.chat(
                         model=model,
@@ -578,6 +593,7 @@ class ModelRouter:
                         temperature=temperature,
                     )
                 except (ModelAuthError, OllamaConnectionError, OllamaError) as exc:
+                    elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
                     logger.warning("Structured call on %s failed for role '%s': %s", model, role, exc)
                     self._emit_audit(
                         {
@@ -585,6 +601,8 @@ class ModelRouter:
                             "role": role,
                             "model": model,
                             "success": False,
+                            "schema": schema.__name__,
+                            "latency_ms": elapsed_ms,
                             "error_type": type(exc).__name__,
                             "error": str(exc),
                         }

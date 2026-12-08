@@ -632,3 +632,47 @@ def test_verifier_rejects_broken_cli_even_when_unit_tests_pass(tmp_path: Path):
     report = res.report_path.read_text(encoding="utf-8")  # type: ignore[union-attr]
     assert "[PASS] pytest passes" in report
     assert "[FAIL] python -m wordstats sample.txt prints hello: 3" in report
+
+
+def test_replan_compacts_step_results_and_logs_planner_latency(tmp_path: Path):
+    cfg = make_config(tmp_path)
+    audit_events: list[dict] = []
+    plan1 = Plan(goal="Test", success_criteria=["ok"], steps=[PlanStep(id=1, description="Write file")])
+    plan2 = Plan(goal="Test", success_criteria=["ok"], steps=[PlanStep(id=1, description="Fix file")])
+    router = ScriptedRouter(cfg, {"planner": [plan2]})
+    router.audit_callback = audit_events.append
+
+    huge_file_body = "SECRET_BULKY_FILE_BODY_" + ("x" * 5000)
+    bulky_results = [
+        {
+            "step_id": 1,
+            "description": "Write file",
+            "status": "failed",
+            "summary": "",
+            "error": "pytest exited with status 4",
+            "tool_calls": [
+                {
+                    "tool": "write_file",
+                    "arguments": {"path": "a.py", "content": huge_file_body},
+                    "success": True,
+                    "output": "Wrote 5023 chars",
+                    "error": "",
+                },
+                {
+                    "tool": "run_shell",
+                    "arguments": {"command": "pytest a.py"},
+                    "success": False,
+                    "output": "error output",
+                    "error": "Command exited with status 4",
+                },
+            ],
+        }
+    ]
+
+    planner = Planner(router, tool_names=["write_file", "run_shell"])
+    planner.replan("Do task", plan1, bulky_results, "Loop detected")
+
+    sent_prompt = router.calls[0][1][1]["content"]
+    assert "SECRET_BULKY_FILE_BODY" not in sent_prompt
+    assert "Command exited with status 4" in sent_prompt
+    assert any(e.get("event") == "planner_latency" and e.get("mode") == "replan" for e in audit_events)
