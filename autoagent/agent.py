@@ -16,7 +16,7 @@ from autoagent.planner import Planner
 from autoagent.safety import AuditLogger, BudgetExceededError, BudgetTracker, LoopDetector, SafetyPolicy
 from autoagent.schemas import Plan, TaskStatus, VerificationResult, utc_now_iso
 from autoagent.tools import ToolContext, ToolRegistry, build_default_registry
-from autoagent.verifier import Verifier
+from autoagent.verifier import Verifier, execute_runnable_checks
 
 logger = logging.getLogger(__name__)
 
@@ -396,34 +396,89 @@ class AutonomousAgent:
                 if hard_abort:
                     break
 
-                # If all steps succeeded, run independent Verifier
+                # If all steps succeeded, run executable runnable_checks IMMEDIATELY before calling critic LLM
                 if not replan_needed:
                     budget.check()
-                    self._emit("verifying", {"task_id": tid})
-                    verification, tok = verifier.verify(
-                        task_prompt=task_prompt,
-                        plan=plan,
-                        step_results=step_results,
-                        workspace_root=self.config.workspace_path,
-                        files_changed=ctx.files_changed,
-                        registry=self.registry,
-                        ctx=ctx,
-                    )
-                    budget.record_tokens(tok)
-                    audit_logger.log({"event": "verification", "result": verification.model_dump()})
-                    self._emit("verified", {"task_id": tid, "result": verification.model_dump()})
+                    precomputed_checks = None
+                    if plan.runnable_checks:
+                        self._emit("running_checks", {"task_id": tid, "count": len(plan.runnable_checks)})
+                        precomputed_checks = execute_runnable_checks(
+                            plan.runnable_checks,
+                            self.registry,
+                            ctx,
+                            task_prompt=task_prompt,
+                        )
+                        audit_logger.log(
+                            {
+                                "event": "runnable_checks_executed",
+                                "results": [c.model_dump() for c in precomputed_checks],
+                            }
+                        )
+                        self._emit(
+                            "checks_finished",
+                            {
+                                "task_id": tid,
+                                "passed": sum(1 for c in precomputed_checks if c.passed),
+                                "total": len(precomputed_checks),
+                                "failed": [c.command for c in precomputed_checks if not c.passed],
+                            },
+                        )
 
-                    if verification.passed:
-                        final_status = TaskStatus.DONE
-                        final_summary = verification.summary
-                        break
+                        # Build actual-vs-expected diff and fail/replan immediately if any check did not pass
+                        non_passing = [c for c in precomputed_checks if not c.passed]
+                        if non_passing:
+                            diff_lines: list[str] = []
+                            for chk_cfg, chk_res in zip(plan.runnable_checks, precomputed_checks):
+                                if chk_res.passed:
+                                    continue
+                                status_tag = "UNVERIFIED" if chk_res.unverified else "FAILED"
+                                diff_lines.append(
+                                    f"[{status_tag}] Command: `{chk_res.command}` (exit={chk_res.exit_code}, "
+                                    f"expected_exit={chk_cfg.expected_exit_code})\n"
+                                    f"  Expected output contains: {chk_cfg.expected_output_contains}\n"
+                                    f"  Actual output: {chk_res.output_preview[:300]!r}\n"
+                                    f"  Reason: {chk_res.failure_reason}"
+                                )
+                            draft_verif = VerificationResult(
+                                passed=False,
+                                summary=f"Early executable checks failed ({len(non_passing)}/{len(precomputed_checks)}).",
+                                missing_or_failed=[f"`{c.command}`: {c.failure_reason}" for c in non_passing],
+                                suggested_fix="Fix the implementation so actual output matches expected output:\n"
+                                + "\n".join(diff_lines),
+                            )
+                            verification = verifier._reconcile_verdict(plan, draft_verif, precomputed_checks)
+                            audit_logger.log({"event": "verification", "result": verification.model_dump()})
+                            self._emit("verified", {"task_id": tid, "result": verification.model_dump()})
+                            replan_needed = True
+                            replan_reason = "Early runnable checks failed (actual vs expected):\n" + "\n".join(diff_lines)
 
-                    replan_needed = True
-                    missing = "; ".join(verification.missing_or_failed)
-                    replan_reason = (
-                        f"Verification failed: {verification.summary}. "
-                        f"Missing/failed: {missing}. Suggested fix: {verification.suggested_fix}"
-                    )
+                    if not replan_needed:
+                        self._emit("verifying", {"task_id": tid})
+                        verification, tok = verifier.verify(
+                            task_prompt=task_prompt,
+                            plan=plan,
+                            step_results=step_results,
+                            workspace_root=self.config.workspace_path,
+                            files_changed=ctx.files_changed,
+                            registry=self.registry,
+                            ctx=ctx,
+                            precomputed_checks=precomputed_checks,
+                        )
+                        budget.record_tokens(tok)
+                        audit_logger.log({"event": "verification", "result": verification.model_dump()})
+                        self._emit("verified", {"task_id": tid, "result": verification.model_dump()})
+
+                        if verification.passed:
+                            final_status = TaskStatus.DONE
+                            final_summary = verification.summary
+                            break
+
+                        replan_needed = True
+                        missing = "; ".join(verification.missing_or_failed)
+                        replan_reason = (
+                            f"Verification failed: {verification.summary}. "
+                            f"Missing/failed: {missing}. Suggested fix: {verification.suggested_fix}"
+                        )
 
                 # Handle replanning
                 if replan_needed:

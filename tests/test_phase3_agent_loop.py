@@ -837,3 +837,76 @@ def test_planner_sets_delegate_to_coder_hint_for_code_writing_steps(tmp_path: Pa
     assert plan.steps[2].tools_hint == ["write_file"]
     assert plan.steps[3].tools_hint == ["write_file"]
     assert plan.steps[4].tools_hint == ["run_shell"]
+
+
+def test_agent_runs_checks_early_and_replans_with_actual_vs_expected_without_critic(tmp_path: Path):
+    """When executor finishes steps with wrong output, early runnable checks catch it and replan without calling critic."""
+    cfg = make_config(tmp_path)
+    (cfg.workspace_path / "app.py").write_text("print('WRONG_OUTPUT')\n", encoding="utf-8")
+
+    plan1 = Plan(
+        goal="Make app.py print EXPECTED_42",
+        success_criteria=["app.py prints EXPECTED_42"],
+        steps=[PlanStep(id=1, description="Run app.py")],
+        runnable_checks=[
+            RunnableCheck(
+                criterion="app.py prints EXPECTED_42",
+                command="python app.py",
+                expected_exit_code=0,
+                expected_output_contains=["EXPECTED_42"],
+            )
+        ],
+    )
+    plan2 = Plan(
+        goal="Fix app.py to print EXPECTED_42",
+        success_criteria=["app.py prints EXPECTED_42"],
+        steps=[PlanStep(id=1, description="Fix app.py")],
+        runnable_checks=plan1.runnable_checks,
+    )
+
+    replan_prompts: list[str] = []
+
+    def capture_replan(messages: list[dict[str, Any]]) -> Plan:
+        replan_prompts.append(str(messages[-1].get("content", "")))
+        return plan2
+
+    router = ScriptedRouter(
+        cfg,
+        {
+            "planner": [plan1, capture_replan],
+            "executor": [
+                # Attempt 1: runs buggy app.py and claims done
+                ModelResponse(
+                    model="mock-exec",
+                    tool_calls=[ToolCall(id="r1", name="run_shell", arguments={"command": "python app.py"})],
+                    total_tokens=5,
+                ),
+                ModelResponse(model="mock-exec", content="Ran app.py.", total_tokens=5),
+                # Attempt 2 (after early-check replan): fixes app.py
+                ModelResponse(
+                    model="mock-exec",
+                    tool_calls=[
+                        ToolCall(
+                            id="w1",
+                            name="write_file",
+                            arguments={"path": "app.py", "content": "print('EXPECTED_42')\n"},
+                        )
+                    ],
+                    total_tokens=5,
+                ),
+                ModelResponse(model="mock-exec", content="Fixed app.py.", total_tokens=5),
+            ],
+            # Critic is only called ONCE (after checks actually pass on attempt 2!)
+            "critic": [VerificationResult(passed=True, summary="Verified EXPECTED_42")],
+        },
+    )
+
+    agent = AutonomousAgent(cfg, router=router, registry=build_default_registry(cfg, include_extended=False))
+    res = agent.run("Make app.py print EXPECTED_42", task_id="task_early_checks")
+
+    assert res.status == TaskStatus.DONE
+    assert res.replan_count == 1
+    assert sum(1 for role, _ in router.calls if role == "critic") == 1
+    assert len(replan_prompts) == 1
+    assert "WRONG_OUTPUT" in replan_prompts[0]
+    assert "EXPECTED_42" in replan_prompts[0]
