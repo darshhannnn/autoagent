@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 import logging
+import re
+import shutil
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -47,6 +49,7 @@ class AgentRunResult:
     replan_count: int = 0
     files_changed: list[str] = field(default_factory=list)
     report_path: Path | None = None
+    workspace_path: Path | None = None
 
 
 def write_task_report(
@@ -65,6 +68,7 @@ def write_task_report(
     replan_count: int,
     error: str = "",
     resumed_from_step: int | None = None,
+    workspace_path: Path | None = None,
 ) -> Path:
     """Write a structured Markdown report (report.md) for a completed or failed task."""
     report_path.parent.mkdir(parents=True, exist_ok=True)
@@ -78,6 +82,8 @@ def write_task_report(
         f"- **Elapsed Time:** {elapsed_seconds:.2f}s",
         f"- **Replans:** {replan_count}",
     ]
+    if workspace_path is not None:
+        lines.append(f"- **Workspace:** `{workspace_path}`")
     if resumed_from_step is not None:
         lines.append(f"- **Recovery:** Resumed from checkpoint at step index {resumed_from_step} after prior interruption")
     lines.extend([
@@ -153,6 +159,49 @@ def write_task_report(
     return report_path
 
 
+_STAGE_EXCLUDE_NAMES = frozenset(
+    {
+        ".venv",
+        "venv",
+        "__pycache__",
+        ".pytest_cache",
+        ".git",
+        "notes.md",
+        "report.md",
+        "summary.md",
+        "readme.md",
+    }
+)
+
+
+def _stage_referenced_inputs(shared_root: Path, task_ws: Path, task_prompt: str) -> list[str]:
+    """Copy top-level input fixtures from shared workspace/ into workspace/<task_id>/ ONLY when named in task_prompt."""
+    staged: list[str] = []
+    if not task_prompt or not shared_root.exists() or shared_root.resolve() == task_ws.resolve():
+        return staged
+    prompt_lower = task_prompt.lower()
+    for entry in sorted(shared_root.iterdir()):
+        name = entry.name
+        name_l = name.lower()
+        if name_l.startswith("task_") or name_l in _STAGE_EXCLUDE_NAMES:
+            continue
+        # Only stage entries explicitly referenced by name in the user prompt
+        if not re.search(rf"(?<![a-z0-9_.-]){re.escape(name_l)}(?:[/\\]|(?![a-z0-9_.-]))", prompt_lower):
+            continue
+        dest = task_ws / name
+        if dest.exists():
+            continue
+        try:
+            if entry.is_dir():
+                shutil.copytree(entry, dest)
+            elif entry.is_file():
+                shutil.copy2(entry, dest)
+            staged.append(name)
+        except OSError as exc:
+            logger.warning("Failed to stage input '%s' into %s: %s", name, task_ws, exc)
+    return staged
+
+
 class AutonomousAgent:
     """Runs a task end-to-end with planning, execution, verification, replanning, and checkpointing."""
 
@@ -192,11 +241,16 @@ class AutonomousAgent:
             except Exception:
                 pass
 
-    def _workspace_listing(self) -> str:
-        ws = self.config.workspace_path
+    def _workspace_listing(self, workspace_root: Path | None = None) -> str:
+        ws = (workspace_root or self.config.workspace_path).resolve()
         if not ws.exists():
             return "(empty)"
-        items = sorted(p.relative_to(ws) for p in ws.rglob("*") if p.is_file())[:40]
+        skip = {"__pycache__", ".pytest_cache", ".git", ".venv", "venv"}
+        items = sorted(
+            p.relative_to(ws)
+            for p in ws.rglob("*")
+            if p.is_file() and not any(part in skip for part in p.relative_to(ws).parts)
+        )[:40]
         return "\n".join(str(p) for p in items) if items else "(empty)"
 
     def run(
@@ -218,11 +272,18 @@ class AutonomousAgent:
         prev_audit_cb = self.router.audit_callback
         self.router.audit_callback = audit_logger.log
 
-        safety = SafetyPolicy(self.config, workspace_root=self.config.workspace_path)
+        # Resolve per-task isolated sandbox (workspace/<task_id>/) when isolate_per_task is enabled
+        task_workspace = self.config.task_workspace_path(tid)
+        task_workspace.mkdir(parents=True, exist_ok=True)
+        staged_inputs: list[str] = []
+        if self.config.workspace.isolate_per_task and not checkpoint:
+            staged_inputs = _stage_referenced_inputs(self.config.workspace_path, task_workspace, task_prompt)
+
+        safety = SafetyPolicy(self.config, workspace_root=task_workspace)
         ctx = ToolContext(
             config=self.config,
             safety=safety,
-            workspace_root=self.config.workspace_path,
+            workspace_root=task_workspace,
             task_id=tid,
             audit_logger=audit_logger,
             approval_callback=self.approval_callback,
@@ -287,7 +348,7 @@ class AutonomousAgent:
         if isinstance(cp.get("initial_checksum_manifest"), dict):
             initial_manifest: dict[str, str] = dict(cp["initial_checksum_manifest"])
         else:
-            initial_manifest = snapshot_workspace_checksums(self.config.workspace_path)
+            initial_manifest = snapshot_workspace_checksums(task_workspace)
             if initial_manifest:
                 (task_dir / "initial_manifest.json").write_text(
                     json.dumps(initial_manifest, indent=2, sort_keys=True),
@@ -298,7 +359,7 @@ class AutonomousAgent:
         planner = Planner(self.router, tool_names=self.registry.names())
         executor = Executor(self.router, self.registry, context_manager=context_mgr)
         verifier = Verifier(self.router)
-        regression_guard = WorkspaceRegressionGuard(self.config.workspace_path, task_dir / "_best_snapshot")
+        regression_guard = WorkspaceRegressionGuard(task_workspace, task_dir / "_best_snapshot")
 
         # Retrieve relevant lessons from memory if configured
         memories: list[str] = []
@@ -331,7 +392,15 @@ class AutonomousAgent:
             checkpoint_callback(state)
 
         try:
-            audit_logger.log({"event": "task_started", "prompt": task_prompt, "resumed": bool(checkpoint)})
+            audit_logger.log(
+                {
+                    "event": "task_started",
+                    "prompt": task_prompt,
+                    "resumed": bool(checkpoint),
+                    "workspace_path": str(task_workspace),
+                    **({"staged_inputs": staged_inputs} if staged_inputs else {}),
+                }
+            )
             if initial_manifest:
                 audit_logger.log(
                     {
@@ -348,7 +417,7 @@ class AutonomousAgent:
                 plan, tok = planner.create_plan(
                     task_prompt,
                     memories=memories,
-                    workspace_listing=self._workspace_listing(),
+                    workspace_listing=self._workspace_listing(task_workspace),
                 )
                 budget.record_tokens(tok)
                 current_step_index = 0
@@ -558,7 +627,7 @@ class AutonomousAgent:
                             task_prompt=task_prompt,
                             plan=plan,
                             step_results=step_results,
-                            workspace_root=self.config.workspace_path,
+                            workspace_root=task_workspace,
                             files_changed=ctx.files_changed,
                             registry=self.registry,
                             ctx=ctx,
@@ -608,7 +677,7 @@ class AutonomousAgent:
                         step_results=step_results,
                         failure_reason=replan_reason,
                         memories=memories,
-                        workspace_listing=self._workspace_listing(),
+                        workspace_listing=self._workspace_listing(task_workspace),
                     )
                     budget.record_tokens(tok)
                     current_step_index = 0
@@ -647,12 +716,14 @@ class AutonomousAgent:
                 replan_count=budget.replan_count,
                 error=final_error,
                 resumed_from_step=resumed_from_step,
+                workspace_path=task_workspace,
             )
             audit_logger.log(
                 {
                     "event": "task_finished",
                     "status": final_status.value,
                     "task_type": task_type,
+                    "workspace_path": str(task_workspace),
                     "steps_taken": budget.steps_taken,
                     "tokens_used": budget.tokens_used,
                     "cumulative_tokens_used": budget.cumulative_tokens_used,
@@ -673,6 +744,7 @@ class AutonomousAgent:
                     "result": final_summary,
                     "error": final_error,
                     "report_path": str(report_path),
+                    "workspace_path": str(task_workspace),
                 },
             )
 
@@ -700,4 +772,5 @@ class AutonomousAgent:
             replan_count=budget.replan_count,
             files_changed=list(ctx.files_changed),
             report_path=report_path,
+            workspace_path=task_workspace,
         )

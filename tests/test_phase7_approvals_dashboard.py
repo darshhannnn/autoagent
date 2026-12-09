@@ -302,7 +302,7 @@ def test_live_dashboard_smoke_submit_approve_view_logs(tmp_path: Path):
                     break
                 time.sleep(0.1)
             assert final_task is not None and final_task["status"] == "done", f"Unexpected task state: {final_task}"
-            assert (cfg.workspace_path / "approved.txt").exists()
+            assert (cfg.task_workspace_path(tid) / "approved.txt").exists()
 
             # 5. View live logs and rendered report.md over HTTP
             r_logs_html = http.get(f"/partials/logs/{tid}")
@@ -475,7 +475,7 @@ def test_live_telegram_approval_smoke_over_real_http(tmp_path: Path):
         th.join(timeout=5)
 
         assert res_ok is not None and res_ok.status == TaskStatus.DONE
-        assert (cfg.workspace_path / "tg_approved.txt").exists()
+        assert (cfg.task_workspace_path(t_ok.id) / "tg_approved.txt").exists()
         assert any("autoagent Approval Required" in m["text"] for m in sent_messages)
         assert any(m["text"].startswith("Approved ") for m in sent_messages)
         assert queue.list_approvals(task_id=t_ok.id)[0].decided_by == "telegram"

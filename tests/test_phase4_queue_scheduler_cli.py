@@ -153,7 +153,7 @@ def test_scheduler_runs_and_recovers_checkpoint(tmp_path: Path):
 
     res = sched.run_once()
     assert res is not None and res.status == TaskStatus.DONE
-    assert (cfg.workspace_path / "step2.txt").read_text(encoding="utf-8") == "resumed!"
+    assert (cfg.task_workspace_path("t_rec") / "step2.txt").read_text(encoding="utf-8") == "resumed!"
 
 
 def test_real_daemon_subprocess_kill_and_restart_resumes_task(tmp_path: Path):
@@ -324,8 +324,9 @@ scheduler:
         # Verify task is stuck in RUNNING in SQLite
         stuck = queue.get_task(task.id)
         assert stuck is not None and stuck.status == TaskStatus.RUNNING
-        assert (tmp_path / "ws" / "part1.txt").exists()
-        assert not (tmp_path / "ws" / "part2.txt").exists()
+        task_ws = tmp_path / "ws" / task.id
+        assert (task_ws / "part1.txt").exists()
+        assert not (task_ws / "part2.txt").exists()
 
         # Allow Step 2 to finish on Daemon #2
         (tmp_path / "allow_step2.flag").write_text("go", encoding="utf-8")
@@ -353,8 +354,8 @@ scheduler:
         assert final.status == TaskStatus.DONE, f"Expected DONE, got {final.status} (error={final.error})"
         assert final.retries == 1
         assert state["plan_calls"] == 1  # Resumed without replanning from scratch!
-        assert (tmp_path / "ws" / "part1.txt").read_text(encoding="utf-8") == "one"
-        assert (tmp_path / "ws" / "part2.txt").read_text(encoding="utf-8") == "two"
+        assert (task_ws / "part1.txt").read_text(encoding="utf-8") == "one"
+        assert (task_ws / "part2.txt").read_text(encoding="utf-8") == "two"
     finally:
         server.shutdown()
 
@@ -498,6 +499,7 @@ models:
 workspace:
   root: "{ws.as_posix()}"
   data_dir: "{(tmp_path / 'data').as_posix()}"
+  isolate_per_task: false
 safety:
   shell_allowlist:
     - "python"
@@ -906,6 +908,6 @@ def test_daemon_approval_timeout_fails_pip_task_safely_without_blocking_queue(tm
     assert apprs[0].status == ApprovalStatus.TIMEOUT
 
     assert r2 is not None and r2.status == TaskStatus.DONE
-    assert (cfg.workspace_path / "hello.txt").read_text(encoding="utf-8").strip() == "hello"
+    assert (cfg.task_workspace_path(t_next.id) / "hello.txt").read_text(encoding="utf-8").strip() == "hello"
     assert queue.get_task(t_pip.id).status == TaskStatus.FAILED  # type: ignore[union-attr]
     assert queue.get_task(t_next.id).status == TaskStatus.DONE  # type: ignore[union-attr]

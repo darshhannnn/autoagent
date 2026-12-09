@@ -48,6 +48,7 @@ class WorkspaceConfig(BaseModel):
     root: str = "./workspace"
     data_dir: str = "./data"
     custom_tools_dir: str = "./tools"
+    isolate_per_task: bool = True
 
 
 class BudgetsConfig(BaseModel):
@@ -124,6 +125,12 @@ class AppConfig(BaseModel):
     def workspace_path(self) -> Path:
         p = Path(self.workspace.root)
         return (p if p.is_absolute() else (self.base_dir / p)).resolve()
+
+    def task_workspace_path(self, task_id: str) -> Path:
+        """Return the sandbox directory for a given task (workspace/<task_id>/ when isolated)."""
+        if self.workspace.isolate_per_task and task_id:
+            return (self.workspace_path / task_id).resolve()
+        return self.workspace_path
 
     @property
     def data_path(self) -> Path:

@@ -86,6 +86,7 @@ def cmd_run(
     max_time: Optional[float] = typer.Option(None, "--max-time", help="Override active time budget (seconds) for this task"),
     no_interactive: bool = typer.Option(False, "--no-interactive", help="Do not prompt interactively for approvals"),
     no_coder: bool = typer.Option(False, "--no-coder", help="Disable delegate_to_coder tool for this run"),
+    shared_workspace: bool = typer.Option(False, "--shared-workspace", help="Run directly in root workspace/ instead of workspace/<task_id>/"),
 ) -> None:
     """Run a single task end-to-end immediately with live Rich output."""
     cfg = _load_cfg(config)
@@ -95,11 +96,14 @@ def cmd_run(
         cfg.budgets.max_time_seconds = max_time
     if no_coder:
         cfg.tools.enable_delegate_to_coder = False
+    if shared_workspace:
+        cfg.workspace.isolate_per_task = False
 
     queue = TaskQueue(cfg.db_path)
     record = queue.add_task(task)
     queue.set_status(record.id, TaskStatus.RUNNING)
-    console.print(Panel(f"[bold]{task}[/]\n[dim]Task ID: {record.id} | Workspace: {cfg.workspace_path}[/]", title="autoagent run"))
+    task_ws = cfg.task_workspace_path(record.id)
+    console.print(Panel(f"[bold]{task}[/]\n[dim]Task ID: {record.id} | Workspace: {task_ws}[/]", title="autoagent run"))
 
     def on_event(event_type: str, data: dict[str, Any]) -> None:
         msg = _format_event_message(event_type, data)
@@ -190,6 +194,7 @@ def cmd_run(
         f"[bold]Steps:[/] {res.steps_taken} | [bold]Tokens:[/] {res.tokens_used} | "
         f"[bold]Time:[/] {res.elapsed_seconds:.1f}s | [bold]Replans:[/] {res.replan_count}\n"
         f"[bold]Files changed:[/] {', '.join(res.files_changed) if res.files_changed else 'None'}\n"
+        f"[bold]Workspace:[/] {res.workspace_path or task_ws}\n"
         f"[bold]Report:[/] {res.report_path}\n"
     )
     if res.result:

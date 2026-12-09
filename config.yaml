@@ -41,6 +41,7 @@ workspace:
   root: "./workspace"
   data_dir: "./data"
   custom_tools_dir: "./tools"
+  isolate_per_task: true
 
 budgets:
   max_steps: 25

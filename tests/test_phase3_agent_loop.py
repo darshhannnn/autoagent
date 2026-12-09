@@ -53,10 +53,11 @@ class ScriptedRouter(ModelRouter):
         return obj, resp
 
 
-def make_config(tmp_path: Path) -> AppConfig:
+def make_config(tmp_path: Path, *, isolate_per_task: bool = False) -> AppConfig:
     cfg = AppConfig()
     cfg.workspace.root = str(tmp_path / "workspace")
     cfg.workspace.data_dir = str(tmp_path / "data")
+    cfg.workspace.isolate_per_task = isolate_per_task
     cfg.ensure_dirs()
     return cfg
 
@@ -2015,3 +2016,99 @@ def test_agent_fails_verification_when_no_data_loss_invariant_violated(tmp_path:
     assert "invariant-check:no-data-loss" in report_txt
     assert "keep.txt" in report_txt
     assert (res.report_path.parent / "initial_manifest.json").exists()
+
+
+def test_per_task_workspace_sandbox_isolation_and_fixture_staging(tmp_path: Path):
+    """Default isolate_per_task=True runs each task in workspace/<task_id>/, blocks cross-task escape, and stages named fixtures."""
+    from autoagent.safety import SafetyPolicy, SecurityError
+
+    cfg = AppConfig()
+    assert cfg.workspace.isolate_per_task is True
+    cfg.workspace.root = str(tmp_path / "workspace")
+    cfg.workspace.data_dir = str(tmp_path / "data")
+    cfg.ensure_dirs()
+
+    # Seed a root fixture directory for Task 2 to reference
+    fixture_dir = cfg.workspace_path / "downloads_test"
+    fixture_dir.mkdir(parents=True)
+    (fixture_dir / "a.txt").write_text("xa.txt", encoding="utf-8")
+
+    # Task 1 writes notes.md and secret.txt inside its own workspace/task_one/
+    router1 = ScriptedRouter(
+        cfg,
+        {
+            "planner": [
+                Plan(
+                    goal="Write notes.md and secret.txt",
+                    success_criteria=["notes.md exists"],
+                    steps=[PlanStep(id=1, description="Write files")],
+                )
+            ],
+            "executor": [
+                ModelResponse(
+                    model="mock",
+                    tool_calls=[
+                        ToolCall(id="w1", name="write_file", arguments={"path": "notes.md", "content": "task 1 notes"}),
+                        ToolCall(id="w2", name="write_file", arguments={"path": "secret.txt", "content": "secret-1"}),
+                    ],
+                    total_tokens=10,
+                ),
+                ModelResponse(model="mock", content="Done writing files.", total_tokens=5),
+            ],
+            "critic": [VerificationResult(passed=True, summary="Done")],
+        },
+    )
+    a1 = AutonomousAgent(cfg, router=router1, registry=build_default_registry(cfg, include_extended=False))
+    r1 = a1.run("Write notes.md and secret.txt", task_id="task_one")
+    assert r1.status == TaskStatus.DONE
+    assert r1.workspace_path == (cfg.workspace_path / "task_one").resolve()
+    assert (cfg.workspace_path / "task_one" / "notes.md").exists()
+    assert not (cfg.workspace_path / "notes.md").exists()
+    assert not (cfg.workspace_path / "task_one" / "downloads_test").exists()  # Not referenced by Task 1!
+
+    # Task 2 mentions downloads_test/ -> receives its own staged copy, cannot see Task 1's notes.md, and cannot traverse ../task_one/secret.txt
+    captured_errors: list[str] = []
+
+    def exec_task2_turn2(messages: list[dict[str, Any]]) -> ModelResponse:
+        for m in messages:
+            if m.get("role") == "tool":
+                captured_errors.append(str(m.get("content", "")))
+        return ModelResponse(model="mock", content="Finished checking sandbox.", total_tokens=5)
+
+    router2 = ScriptedRouter(
+        cfg,
+        {
+            "planner": [
+                Plan(
+                    goal="Inspect downloads_test/",
+                    success_criteria=["downloads_test inspected"],
+                    steps=[PlanStep(id=1, description="Inspect downloads_test")],
+                )
+            ],
+            "executor": [
+                ModelResponse(
+                    model="mock",
+                    tool_calls=[
+                        ToolCall(id="r2", name="read_file", arguments={"path": "notes.md"}),
+                        ToolCall(id="r3", name="read_file", arguments={"path": "../task_one/secret.txt"}),
+                        ToolCall(id="r1", name="read_file", arguments={"path": "downloads_test/a.txt"}),
+                    ],
+                    total_tokens=10,
+                ),
+                exec_task2_turn2,
+            ],
+            "critic": [VerificationResult(passed=True, summary="Checked")],
+        },
+    )
+    a2 = AutonomousAgent(cfg, router=router2, registry=build_default_registry(cfg, include_extended=False))
+    r2 = a2.run("Inspect downloads_test/ files", task_id="task_two")
+    assert r2.status == TaskStatus.DONE
+    assert r2.workspace_path == (cfg.workspace_path / "task_two").resolve()
+    assert (cfg.workspace_path / "task_two" / "downloads_test" / "a.txt").read_text(encoding="utf-8") == "xa.txt"
+    assert any("xa.txt" in e for e in captured_errors)
+    assert any("File not found: notes.md" in e for e in captured_errors)
+    assert any("Path traversal blocked" in e for e in captured_errors)
+    # Verify SafetyPolicy blocks traversal into sibling task sandbox directly too
+    pol2 = SafetyPolicy(cfg, workspace_root=r2.workspace_path)
+    with pytest.raises(SecurityError):
+        pol2.resolve_workspace_path("../task_one/secret.txt")
