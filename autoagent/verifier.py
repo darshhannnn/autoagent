@@ -24,12 +24,13 @@ from autoagent.schemas import (
 from autoagent.tools import ToolContext, ToolRegistry
 
 _VERIFIER_SYSTEM = """You are the Critic/Verifier for autoagent.
-Evaluate ONLY the listed success criteria using the executed runnable check results and workspace file list.
+Evaluate strictly against the ORIGINAL USER PROMPT and all listed success criteria using the executed runnable check results and workspace file list.
 Rules:
+- Judge against the ORIGINAL USER PROMPT first. NEVER set `passed: true` if the plan rewrote/substituted a different goal, pivoted to an unrelated fallback topic, or failed to access a URL or resource explicitly required by the original prompt.
 - Base your judgment primarily on EXECUTED RUNNABLE CHECK OUTPUTS.
 - File listing alone NEVER overrides a failed runnable check.
-- Set `passed: true` ONLY if every check passed and every listed criterion is met.
-- If anything failed or is missing, set `passed: false`, list failures in `missing_or_failed`, and give a concrete `suggested_fix`.
+- Set `passed: true` ONLY if every check passed AND the original user prompt's requirements are genuinely met.
+- If anything failed, is missing, or drifted from the original prompt, set `passed: false`, list failures in `missing_or_failed`, and give a concrete `suggested_fix`.
 - Return ONLY JSON matching the VerificationResult schema.
 """
 
@@ -908,6 +909,40 @@ def check_no_data_loss_invariant(
     )
 
 
+def check_prompt_urls_fetched(
+    task_prompt: str,
+    audit_log_path: Path | None,
+) -> RunnableCheckResult | None:
+    """When the original user prompt explicitly specifies http(s) URL(s), verify every one was actually fetched."""
+    if not task_prompt:
+        return None
+    prompt_urls = list(dict.fromkeys(_extract_urls(task_prompt)))
+    if not prompt_urls:
+        return None
+    _, fetched_norm, _ = _load_audit_web_provenance(audit_log_path)
+    missing = [u for u in prompt_urls if _normalize_url(u) not in fetched_norm]
+    passed = len(missing) == 0
+    return RunnableCheckResult(
+        criterion="Every URL explicitly requested in the original user prompt was successfully fetched",
+        command="invariant-check:prompt-urls-fetched",
+        passed=passed,
+        exit_code=0 if passed else 1,
+        output_preview=(
+            f"Verified {len(prompt_urls)} prompt URL(s) fetched successfully."
+            if passed
+            else f"Unfetched prompt URL(s): {missing}"
+        ),
+        failure_reason=(
+            ""
+            if passed
+            else (
+                f"Required URL(s) from the original user prompt were never successfully fetched: {missing}. "
+                "Do not substitute a different URL or fallback topic; fail honestly if the URL is unreachable."
+            )
+        ),
+    )
+
+
 def execute_runnable_checks(
     checks: list[RunnableCheck],
     registry: ToolRegistry | None,
@@ -919,7 +954,8 @@ def execute_runnable_checks(
     if registry is None or ctx is None:
         return []
     has_initial_manifest = bool(ctx.initial_checksum_manifest)
-    if not checks and not _REPORT_MD_PROMPT_RE.search(task_prompt or "") and not has_initial_manifest:
+    has_prompt_urls = bool(_extract_urls(task_prompt or ""))
+    if not checks and not _REPORT_MD_PROMPT_RE.search(task_prompt or "") and not has_initial_manifest and not has_prompt_urls:
         return []
 
     results: list[RunnableCheckResult] = []
@@ -1010,6 +1046,11 @@ def execute_runnable_checks(
         )
         if ndl is not None:
             results.append(ndl)
+
+    # Append deterministic prompt-URL check so impossible/unreachable prompt URLs can never false-pass
+    prompt_url_chk = check_prompt_urls_fetched(task_prompt, audit_path)
+    if prompt_url_chk is not None:
+        results.append(prompt_url_chk)
 
     return results
 
@@ -1315,10 +1356,12 @@ class Verifier:
             else "(none executed)"
         )
         user_content = (
+            f"Original User Prompt (Immutable Ground Truth):\n{task_prompt}\n\n"
+            f"Locked Plan Goal:\n{plan.goal}\n\n"
             f"Criteria Requiring Review:\n{criteria_block}\n\n"
             f"Executed Runnable Checks:\n{checks_block}\n\n"
             f"{file_list}\n\n"
-            "Return VerificationResult JSON."
+            "Judge strictly against the Original User Prompt above. Return VerificationResult JSON."
         )
         messages = [
             {"role": "system", "content": _VERIFIER_SYSTEM},

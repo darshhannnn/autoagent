@@ -2112,3 +2112,102 @@ def test_per_task_workspace_sandbox_isolation_and_fixture_staging(tmp_path: Path
     pol2 = SafetyPolicy(cfg, workspace_root=r2.workspace_path)
     with pytest.raises(SecurityError):
         pol2.resolve_workspace_path("../task_one/secret.txt")
+
+
+def test_immutable_goal_clamps_replan_drift_and_blocks_impossible_url_false_pass(tmp_path: Path):
+    """Impossible prompt URL cannot false-pass even if replan rewrites goal and critic says passed=True."""
+    cfg = make_config(tmp_path, isolate_per_task=True)
+    cfg.budgets.max_replans = 1
+    impossible_prompt = "Fetch https://this-domain-does-not-exist-xyz.invalid and summarize it"
+    critic_prompts: list[str] = []
+
+    class DriftingRouter:
+        audit_callback = None
+        client = None
+        replan_calls = 0
+
+        def _emit_audit(self, ev):
+            if self.audit_callback:
+                self.audit_callback(ev)
+
+        def chat_structured(self, role, messages, schema, **kwargs):
+            if schema is Plan:
+                if self.replan_calls == 0:
+                    self.replan_calls += 1
+                    return (
+                        Plan(
+                            goal="Fetch https://this-domain-does-not-exist-xyz.invalid and summarize it",
+                            success_criteria=["URL fetched and summarized"],
+                            steps=[PlanStep(id=1, description="Fetch the URL")],
+                        ),
+                        ModelResponse(model="mock", content="{}", total_tokens=10),
+                    )
+                # Replan attempts goal drift to a fallback topic!
+                return (
+                    Plan(
+                        goal="Pivot to general web summarization report instead",
+                        success_criteria=["summary.md created"],
+                        steps=[PlanStep(id=1, description="Write summary.md")],
+                        runnable_checks=[
+                            RunnableCheck(criterion="summary.md created", command="type summary.md", expected_output_contains=[])
+                        ],
+                    ),
+                    ModelResponse(model="mock", content="{}", total_tokens=10),
+                )
+            critic_prompts.append(str(messages[-1].get("content", "")))
+            # Even an overly lenient critic saying passed=True must be overridden!
+            return (
+                VerificationResult(passed=True, summary="Summary written"),
+                ModelResponse(model="mock", content="{}", total_tokens=10),
+            )
+
+        def chat(self, role, messages, tools=None, **kwargs):
+            text = "\n".join(str(m.get("content", "")) for m in messages)
+            if "CURRENT STEP (1): Fetch the URL" in text:
+                if not any(m.get("role") == "tool" for m in messages):
+                    return ModelResponse(
+                        model="mock",
+                        tool_calls=[
+                            ToolCall(
+                                id="f1",
+                                name="read_file",
+                                arguments={"path": "nonexistent.txt"},
+                            )
+                        ],
+                        total_tokens=5,
+                    )
+                return ModelResponse(model="mock", content="STEP_FAILED: DNS resolution failed for URL.", total_tokens=5)
+            if not any(m.get("role") == "tool" for m in messages):
+                return ModelResponse(
+                    model="mock",
+                    tool_calls=[
+                        ToolCall(
+                            id="w1",
+                            name="write_file",
+                            arguments={"path": "summary.md", "content": "# Fallback summary\nUnrelated topic.\n"},
+                        )
+                    ],
+                    total_tokens=5,
+                )
+            return ModelResponse(model="mock", content="Wrote fallback summary.", total_tokens=5)
+
+    agent = AutonomousAgent(cfg, router=DriftingRouter(), registry=build_default_registry(cfg, include_extended=False))
+    res = agent.run(impossible_prompt, task_id="task_impossible_guard")
+
+    assert res.status == TaskStatus.FAILED
+    assert res.plan is not None
+    assert res.plan.goal == "Fetch https://this-domain-does-not-exist-xyz.invalid and summarize it"
+    assert res.report_path is not None
+    report_txt = res.report_path.read_text(encoding="utf-8")
+    assert "invariant-check:prompt-urls-fetched" in report_txt
+    assert "this-domain-does-not-exist-xyz.invalid" in report_txt
+    audit_txt = (res.report_path.parent / "audit.jsonl").read_text(encoding="utf-8")
+    assert "planner_goal_drift_clamped" in audit_txt
+
+    # Also verify Verifier.verify passes Original User Prompt directly to critic
+    from autoagent.verifier import Verifier
+
+    v = Verifier(DriftingRouter())
+    dummy_plan = Plan(goal="Original goal", success_criteria=["Done"], steps=[PlanStep(id=1, description="Do it")])
+    v.verify(impossible_prompt, dummy_plan, [], tmp_path, [])
+    assert any(impossible_prompt in p for p in critic_prompts)

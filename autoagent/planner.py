@@ -13,6 +13,7 @@ _PLANNER_SYSTEM_BASE = """You are the Planner for autoagent on Windows 11 (cmd/P
 Output a concise JSON plan (2 to 6 steps) with explicit `success_criteria` and executable `runnable_checks`.
 
 Rules:
+- IMMUTABLE GOAL RULE: Always preserve the user's original task goal verbatim. NEVER substitute, dilute, or invent a fallback goal (e.g., if a required URL is unreachable or a required resource does not exist, NEVER pivot to a generic web search or a different topic).
 - Platform is Windows (cmd/PowerShell). NEVER use Unix-only commands (`test -f`, `[ -f`, `grep`, `awk`, `sed`, `bash`, `sh`, `cat`).
 - Working directory (cwd) is ALREADY `workspace/`. NEVER prefix file paths or commands with `workspace/` (use `wordstats/cli.py`, `pytest`, `python -m wordstats sample.txt`).
 - For Python CLI projects, include `__init__.py` and `__main__.py` inside the package so `python -m <pkg> <args>` works from cwd.
@@ -450,12 +451,15 @@ class Planner:
         *,
         memories: list[str] | None = None,
         workspace_listing: str = "",
+        original_goal: str | None = None,
     ) -> tuple[Plan, int]:
+        locked_goal = (original_goal or previous_plan.goal or task_prompt).strip()
         tools_str = ", ".join(self.tool_names) if self.tool_names else "standard file, shell, python, and web tools"
         compact_results = compact_step_results(step_results)
         prev_steps_compact = [{"id": s.id, "description": s.description[:120]} for s in previous_plan.steps]
         parts = [
-            f"Original Task:\n{task_prompt}",
+            f"Original Task (IMMUTABLE):\n{task_prompt}",
+            f"\nImmutable Goal (MUST NOT BE CHANGED OR SUBSTITUTED):\n{locked_goal}",
             f"\nAvailable tools: {tools_str}",
             f"\nPrevious Steps:\n{json.dumps(prev_steps_compact, separators=(',', ':'))}",
             f"\nStep Results (compact):\n{json.dumps(compact_results, separators=(',', ':'))}",
@@ -467,7 +471,8 @@ class Planner:
             mem_block = "\n".join(f"- {m}" for m in memories)
             parts.append(f"\nRelevant lessons from past tasks:\n{mem_block}")
         parts.append(
-            "\nProduce a REVISED plan that avoids repeating the failure/loop and finishes the remaining work cleanly. "
+            "\nProduce a REVISED plan that avoids repeating the failure/loop and finishes the ORIGINAL task cleanly. "
+            "Do NOT rewrite or substitute the goal with a different topic or fallback task if a required URL or resource is unreachable. "
             "Do not redo steps whose outputs already exist and are valid unless they need fixing."
         )
 
@@ -476,4 +481,14 @@ class Planner:
             {"role": "system", "content": build_planner_system_prompt(has_coder=has_coder)},
             {"role": "user", "content": "\n".join(parts)},
         ]
-        return self._plan_with_check_validation(messages, task_prompt, mode="replan", temperature=0.2)
+        revised, total_tokens = self._plan_with_check_validation(messages, task_prompt, mode="replan", temperature=0.2)
+        if revised.goal.strip() != locked_goal:
+            self.router._emit_audit(
+                {
+                    "event": "planner_goal_drift_clamped",
+                    "attempted_goal": revised.goal[:240],
+                    "locked_goal": locked_goal[:240],
+                }
+            )
+            revised.goal = locked_goal
+        return revised, total_tokens

@@ -338,6 +338,7 @@ class AutonomousAgent:
                 plan = Plan.model_validate_json(cp["plan_json"])
             except Exception:
                 plan = None
+        original_goal: str = str(cp.get("original_goal") or (plan.goal if plan else ""))
 
         step_results: list[dict[str, Any]] = list(cp.get("step_results", []))
         current_step_index: int = int(cp.get("current_step_index", 0))
@@ -379,6 +380,7 @@ class AutonomousAgent:
                 return
             state = {
                 "task_id": tid,
+                "original_goal": original_goal,
                 "plan_json": plan.model_dump_json() if plan else "",
                 "current_step_index": current_step_index,
                 "step_results": step_results,
@@ -419,6 +421,7 @@ class AutonomousAgent:
                     memories=memories,
                     workspace_listing=self._workspace_listing(task_workspace),
                 )
+                original_goal = original_goal or plan.goal
                 budget.record_tokens(tok)
                 current_step_index = 0
                 persist_checkpoint()
@@ -678,6 +681,7 @@ class AutonomousAgent:
                         failure_reason=replan_reason,
                         memories=memories,
                         workspace_listing=self._workspace_listing(task_workspace),
+                        original_goal=original_goal,
                     )
                     budget.record_tokens(tok)
                     current_step_index = 0
