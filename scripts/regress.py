@@ -159,7 +159,9 @@ def evaluate_deliverable(
         lines = {ln.strip() for ln in txt.splitlines()}
         missing_h = [h for h in headings if h not in lines]
         wc = len(txt.split())
-        urls = list(dict.fromkeys(re.findall(r"https?://[^\s<>\"'\)\]\*`]+", txt)))
+        m_src = re.search(r"(?im)^##\s+sources\s*$", txt)
+        src_sec = txt[m_src.end() :] if m_src else ""
+        urls = list(dict.fromkeys(re.findall(r"https?://[^\s<>\"'\)\]\*`]+", src_sec)))
         ok = status == "done" and not missing_h and (400 <= wc <= 900) and len(urls) >= 5
         return ok, f"words={wc}, urls={len(urls)}, missing_headings={len(missing_h)}"
 
