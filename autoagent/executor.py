@@ -26,7 +26,7 @@ _EXECUTOR_SYSTEM_BASE = """You are the Executor for autoagent, an autonomous AI 
 Rules:
 - Use the provided tools via native tool calling to complete the assigned step.
 - Your working directory (cwd) is ALREADY `workspace/`. Use paths relative to it in BOTH file tools and shell commands (e.g., `wordstats/cli.py` and `pytest`, NEVER `workspace/wordstats/...`). Never attempt path traversal outside the workspace.
-- `write_file` creates parent directories automatically — you do not need to call `mkdir` before writing a nested file like `tests/test_wordstats.py`.
+- `write_file` creates parent directories automatically. For organizing, creating folders, moving, copying, or listing files, ALWAYS use the native tools (`make_dir`, `move_file`, `copy_file`, `list_dir`) instead of shell commands (`mkdir`, `move`, `copy`, `mv`, `ls`).
 - NEVER fabricate tool outputs or claim a step is finished without calling tools to perform and verify it.
 - NEVER decide on your own whether CLI or script output is "correct" — compare the observed stdout/stderr strictly against the expected output listed in `Runnable Checks` below. If any expected substring is missing from actual output, it is a bug; fix the code and re-run before finishing.
 - Python packages: Use Python standard library modules or packages installed in the active environment. If a required third-party package is missing (ModuleNotFoundError), either use standard-library/installed alternatives or install it via `run_shell` (which goes through the approval gate).
@@ -70,7 +70,7 @@ class StepExecutionOutcome:
     precomputed_checks: list[RunnableCheckResult] | None = None
 
 
-_MUTATING_TOOLS = frozenset({"write_file", "edit_file", "delegate_to_coder"})
+_MUTATING_TOOLS = frozenset({"write_file", "edit_file", "delegate_to_coder", "make_dir", "move_file", "copy_file"})
 
 
 def _command_matches_any_check(command: str, checks: list[RunnableCheck]) -> bool:

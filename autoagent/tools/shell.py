@@ -65,7 +65,6 @@ def _exec_subprocess(
 
 _LEADING_PYTEST_RE = re.compile(r"(?i)^\s*pytest(?:\.exe)?(?=\s|$)(.*)$")
 _PYTHON_M_PYTEST_RE = re.compile(r"(?i)^\s*(python3?(?:\.exe)?\s+-m\s+pytest)(?=\s|$)(.*)$")
-_UNIX_MKDIR_P_RE = re.compile(r"(?i)^\s*mkdir\s+-p\s+(.+)$")
 _PIP_INSTALL_SEGMENT_RE = re.compile(
     r"(?i)^\s*(?:(?:python3?(?:\.exe)?\s+-m\s+pip)|pip3?(?:\.exe)?|uv\s+pip)\s+install(?:\s+(.*))?$"
 )
@@ -98,12 +97,8 @@ def rewrite_pip_install_for_workspace_venv(command: str, venv_python: Path) -> s
 
 
 def normalize_shell_command(command: str) -> str:
-    """Normalize common cross-platform commands for Windows (pytest + mkdir -p)."""
-    cmd = normalize_pytest_command(command)
-    if m_mk := _UNIX_MKDIR_P_RE.match(cmd):
-        target = m_mk.group(1).strip().replace("/", "\\")
-        return f'if not exist {target} mkdir {target}'
-    return cmd
+    """Normalize pytest invocation for workspace-local execution (no Unix shell rewriting)."""
+    return normalize_pytest_command(command)
 
 
 def normalize_pytest_command(command: str) -> str:

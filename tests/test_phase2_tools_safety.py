@@ -182,11 +182,10 @@ def test_shell_safety_allowlist_and_rm_rf_requires_approval(env):
     assert "hello_world" in r.output
     assert len(approvals_seen) == 0
 
-    # mkdir inside workspace is allowed without approval (and mkdir -p normalizes cleanly on Windows)
-    r_mk = reg.execute("run_shell", {"command": "mkdir -p nested_dir/sub"}, ctx)
+    # Windows-native mkdir inside workspace is allowed without approval (Unix `mkdir -p` rewriting removed)
+    r_mk = reg.execute("run_shell", {"command": r"mkdir nested_dir\sub"}, ctx)
     assert r_mk.success, r_mk.error
     assert (ws / "nested_dir" / "sub").is_dir()
-    assert not (ws / "-p").exists()
     assert len(approvals_seen) == 0
 
     # mkdir outside workspace still triggers approval
@@ -603,3 +602,47 @@ def test_pip_install_requires_approval_and_routes_to_workspace_venv(tmp_path: Pa
     assert env_used.get("APPDATA") == "C:\\Users\\TestUser\\AppData\\Roaming"
     assert env_used["PATH"].startswith(str(fake_venv_py.parent.resolve()))
     assert build_scrubbed_env(workspace_root=ws)["VIRTUAL_ENV"] == str((ws / ".venv").resolve())
+
+
+def test_native_make_dir_move_file_copy_file_and_no_unix_rewrite(env):
+    """Native make_dir/move_file/copy_file work cleanly inside workspace, block traversal/overwrite, and shell drops mkdir -p rewrite."""
+    from autoagent.tools.shell import normalize_shell_command
+
+    _, ws, _, _, reg, ctx, _ = env
+
+    # Unix mkdir -p is no longer rewritten by shell.py
+    assert normalize_shell_command("mkdir -p a/b c/d") == "mkdir -p a/b c/d"
+
+    # 1. make_dir creates nested directories
+    r_dir = reg.execute("make_dir", {"path": "downloads_test/images"}, ctx)
+    assert r_dir.success
+    assert (ws / "downloads_test" / "images").is_dir()
+
+    # 2. move_file into directory target preserves bytes and blocks silent overwrite
+    (ws / "downloads_test" / "photo1.jpg").write_text("xphoto1.jpg", encoding="utf-8")
+    (ws / "downloads_test" / "PHOTO2.JPG").write_text("xPHOTO2.JPG", encoding="utf-8")
+    r_mv1 = reg.execute("move_file", {"src": "downloads_test/photo1.jpg", "dst": "downloads_test/images/"}, ctx)
+    assert r_mv1.success
+    assert not (ws / "downloads_test" / "photo1.jpg").exists()
+    assert (ws / "downloads_test" / "images" / "photo1.jpg").read_text(encoding="utf-8") == "xphoto1.jpg"
+
+    # Moving onto an existing file without overwrite=True fails safely
+    (ws / "downloads_test" / "dup.jpg").write_text("other", encoding="utf-8")
+    r_mv_clash = reg.execute(
+        "move_file",
+        {"src": "downloads_test/dup.jpg", "dst": "downloads_test/images/photo1.jpg"},
+        ctx,
+    )
+    assert not r_mv_clash.success
+    assert "already exists" in r_mv_clash.error
+    assert (ws / "downloads_test" / "images" / "photo1.jpg").read_text(encoding="utf-8") == "xphoto1.jpg"
+
+    # 3. copy_file copies preserving bytes and blocks traversal outside workspace
+    r_cp = reg.execute("copy_file", {"src": "downloads_test/PHOTO2.JPG", "dst": "downloads_test/images/"}, ctx)
+    assert r_cp.success
+    assert (ws / "downloads_test" / "PHOTO2.JPG").exists()
+    assert (ws / "downloads_test" / "images" / "PHOTO2.JPG").read_text(encoding="utf-8") == "xPHOTO2.JPG"
+
+    r_escape = reg.execute("move_file", {"src": "downloads_test/PHOTO2.JPG", "dst": "../escaped.jpg"}, ctx)
+    assert not r_escape.success
+    assert "Path traversal blocked" in r_escape.error

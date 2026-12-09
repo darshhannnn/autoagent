@@ -16,6 +16,7 @@ Rules:
 - IMMUTABLE GOAL RULE: Always preserve the user's original task goal verbatim. NEVER substitute, dilute, or invent a fallback goal (e.g., if a required URL is unreachable or a required resource does not exist, NEVER pivot to a generic web search or a different topic).
 - Platform is Windows (cmd/PowerShell). NEVER use Unix-only commands (`test -f`, `[ -f`, `grep`, `awk`, `sed`, `bash`, `sh`, `cat`).
 - Working directory (cwd) is ALREADY `workspace/`. NEVER prefix file paths or commands with `workspace/` (use `wordstats/cli.py`, `pytest`, `python -m wordstats sample.txt`).
+- FILE & FOLDER OPERATIONS: For creating directories, moving, copying, or listing files, plan steps using the native file tools (`make_dir`, `move_file`, `copy_file`, `list_dir`) rather than shell `mkdir`/`move`/`copy`/`ls`.
 - For Python CLI projects, include `__init__.py` and `__main__.py` inside the package so `python -m <pkg> <args>` works from cwd.
 - RESEARCH TASKS: For web research reports (`report.md`), keep the plan to 2 steps: (1) use `web_search` and `fetch_url` to gather the required distinct sources (each `fetch_url` automatically saves a per-source note to `notes.md`), and (2) `read_file("notes.md")` and write `report.md` directly via `write_file` from `notes.md` only.
 {coder_rule}- MANDATORY END-TO-END STEP: Always include a step that creates a real sample input file (if applicable) and runs the real CLI / script entry point on it, plus runs `pytest` when tests exist.

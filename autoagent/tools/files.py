@@ -367,6 +367,124 @@ def edit_file(
 
 
 @tool
+def make_dir(path: str, ctx: ToolContext | None = None) -> ToolResult:
+    """Create a directory (and any missing parent directories) inside the workspace.
+
+    Args:
+        path: Relative directory path inside the workspace.
+    """
+    assert ctx is not None
+    target = ctx.safety.resolve_workspace_path(path)
+    if target.exists() and not target.is_dir():
+        return ToolResult(tool_name="make_dir", success=False, error=f"Path exists and is a file: {path}")
+    target.mkdir(parents=True, exist_ok=True)
+    norm_rel = target.relative_to(ctx.workspace_root).as_posix()
+    return ToolResult(tool_name="make_dir", success=True, output=f"Directory ready: {norm_rel}")
+
+
+@tool
+def move_file(
+    src: str,
+    dst: str,
+    overwrite: bool = False,
+    ctx: ToolContext | None = None,
+) -> ToolResult:
+    """Move or rename a file or directory strictly inside the workspace (creates parent directories automatically).
+
+    Args:
+        src: Relative source path inside the workspace.
+        dst: Relative destination file path or destination directory inside the workspace.
+        overwrite: If False (default), refuse to overwrite an existing file at the destination.
+    """
+    assert ctx is not None
+    src_path = ctx.safety.resolve_workspace_path(src)
+    if not src_path.exists():
+        return ToolResult(tool_name="move_file", success=False, error=f"Source not found: {src}")
+
+    dst_raw = dst.strip()
+    dst_path = ctx.safety.resolve_workspace_path(dst_raw)
+    if dst_path.is_dir() or dst_raw.endswith("/") or dst_raw.endswith("\\"):
+        dst_path.mkdir(parents=True, exist_ok=True)
+        final_dst = ctx.safety.resolve_workspace_path(str((dst_path / src_path.name).relative_to(ctx.workspace_root)))
+    else:
+        dst_path.parent.mkdir(parents=True, exist_ok=True)
+        final_dst = dst_path
+
+    if src_path.resolve() == final_dst.resolve():
+        norm_rel = final_dst.relative_to(ctx.workspace_root).as_posix()
+        return ToolResult(tool_name="move_file", success=True, output=f"Already at destination: {norm_rel}")
+
+    if final_dst.exists() and not overwrite:
+        norm_dst = final_dst.relative_to(ctx.workspace_root).as_posix()
+        return ToolResult(
+            tool_name="move_file",
+            success=False,
+            error=f"Destination already exists: '{norm_dst}' (pass overwrite=true to replace, or choose a distinct name).",
+        )
+
+    shutil.move(str(src_path), str(final_dst))
+    ctx.record_file_changed(final_dst)
+    src_rel = src_path.relative_to(ctx.workspace_root).as_posix()
+    dst_rel = final_dst.relative_to(ctx.workspace_root).as_posix()
+    return ToolResult(
+        tool_name="move_file",
+        success=True,
+        output=f"Moved '{src_rel}' -> '{dst_rel}'",
+        files_changed=[dst_rel],
+    )
+
+
+@tool
+def copy_file(
+    src: str,
+    dst: str,
+    overwrite: bool = False,
+    ctx: ToolContext | None = None,
+) -> ToolResult:
+    """Copy a file strictly inside the workspace (creates parent directories automatically).
+
+    Args:
+        src: Relative source file path inside the workspace.
+        dst: Relative destination file path or destination directory inside the workspace.
+        overwrite: If False (default), refuse to overwrite an existing file at the destination.
+    """
+    assert ctx is not None
+    src_path = ctx.safety.resolve_workspace_path(src)
+    if not src_path.exists():
+        return ToolResult(tool_name="copy_file", success=False, error=f"Source not found: {src}")
+    if src_path.is_dir():
+        return ToolResult(tool_name="copy_file", success=False, error=f"Source is a directory, not a file: {src}")
+
+    dst_raw = dst.strip()
+    dst_path = ctx.safety.resolve_workspace_path(dst_raw)
+    if dst_path.is_dir() or dst_raw.endswith("/") or dst_raw.endswith("\\"):
+        dst_path.mkdir(parents=True, exist_ok=True)
+        final_dst = ctx.safety.resolve_workspace_path(str((dst_path / src_path.name).relative_to(ctx.workspace_root)))
+    else:
+        dst_path.parent.mkdir(parents=True, exist_ok=True)
+        final_dst = dst_path
+
+    if final_dst.exists() and not overwrite:
+        norm_dst = final_dst.relative_to(ctx.workspace_root).as_posix()
+        return ToolResult(
+            tool_name="copy_file",
+            success=False,
+            error=f"Destination already exists: '{norm_dst}' (pass overwrite=true to replace, or choose a distinct name).",
+        )
+
+    shutil.copy2(src_path, final_dst)
+    ctx.record_file_changed(final_dst)
+    src_rel = src_path.relative_to(ctx.workspace_root).as_posix()
+    dst_rel = final_dst.relative_to(ctx.workspace_root).as_posix()
+    return ToolResult(
+        tool_name="copy_file",
+        success=True,
+        output=f"Copied '{src_rel}' -> '{dst_rel}'",
+        files_changed=[dst_rel],
+    )
+
+
+@tool
 def list_dir(path: str = ".", recursive: bool = False, ctx: ToolContext | None = None) -> ToolResult:
     """List files and directories inside the workspace.
 
