@@ -32,6 +32,9 @@ class ToolContext:
     files_changed: list[str] = field(default_factory=list)
     non_interactive: bool = False
     task_prompt: str = ""
+    initial_checksum_manifest: dict[str, str] = field(default_factory=dict)
+    last_approval_status: str = ""
+    last_approval_decided_by: str = ""
 
     def request_approval(self, action_type: str, action_detail: str, reason: str) -> bool:
         """Request approval for a sensitive action. Fails safe (returns False) if no handler is configured."""

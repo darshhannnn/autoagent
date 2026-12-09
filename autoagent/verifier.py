@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+from collections import Counter
 import difflib
+import hashlib
 import json
 import re
 import shutil
@@ -791,6 +793,121 @@ def run_report_provenance_and_structure_checks(
     return results
 
 
+_NEGATED_DELETE_RE = re.compile(
+    r"(?i)\b(?:don'?t|do\s+not|never|without|no|avoid)\s+(?:delete|deleting|deletion|remove|removing|removal|erase|erasing|purge|wipe)\b"
+)
+_EXPLICIT_DELETE_RE = re.compile(
+    r"(?i)\b(?:delete|remove|erase|purge|wipe)\s+(?:the\s+|all\s+|old\s+|unused\s+|temp\s+)?(?:file|files|folder|folders|dir|directory|directories|\S+\.\w+)"
+)
+_STRICT_CHECKSUM_TASK_RE = re.compile(
+    r"(?i)(?:don'?t\s+delete|do\s+not\s+delete|never\s+delete|without\s+deleting|"
+    r"\b(?:organize|reorganize|re-organize|categorize|sort|move|relocate|subfolder|subfolders|archive|preserve)\b)"
+)
+
+
+def snapshot_workspace_checksums(workspace_root: Path) -> dict[str, str]:
+    """Snapshot SHA-256 checksums of all non-cache regular files currently in workspace_root."""
+    manifest: dict[str, str] = {}
+    root = workspace_root.resolve()
+    if not root.exists():
+        return manifest
+    for fp in sorted(root.rglob("*")):
+        if not fp.is_file():
+            continue
+        rel = fp.relative_to(root)
+        if any(part in _SNAPSHOT_SKIP_DIRS for part in rel.parts):
+            continue
+        try:
+            digest = hashlib.sha256(fp.read_bytes()).hexdigest()
+        except OSError:
+            continue
+        manifest[rel.as_posix()] = digest
+    return manifest
+
+
+def _prompt_explicitly_requests_deletion(task_prompt: str) -> bool:
+    """Return True only when the task prompt affirmatively asks to delete files (ignoring negated phrases)."""
+    if not task_prompt:
+        return False
+    cleaned = _NEGATED_DELETE_RE.sub(" ", task_prompt)
+    return bool(_EXPLICIT_DELETE_RE.search(cleaned))
+
+
+def check_no_data_loss_invariant(
+    workspace_root: Path,
+    initial_manifest: dict[str, str],
+    task_prompt: str = "",
+    *,
+    files_changed: list[str] | None = None,
+) -> RunnableCheckResult | None:
+    """Verify pre-existing workspace files were not lost or silently overwritten.
+
+    For file-moving/organizing/no-delete tasks, every original SHA-256 checksum (exact multiset)
+    must still exist somewhere in workspace_root. For general in-place editing tasks, a pre-existing
+    file's checksum may change ONLY if that exact file was explicitly modified via file tools and
+    still exists as a non-empty file; all other original checksums must remain intact.
+    """
+    if not initial_manifest:
+        return None
+    if _prompt_explicitly_requests_deletion(task_prompt):
+        return None
+
+    current_manifest = snapshot_workspace_checksums(workspace_root)
+    strict_mode = bool(_STRICT_CHECKSUM_TASK_RE.search(task_prompt or ""))
+    changed_norm = {p.replace("\\", "/").lstrip("./") for p in (files_changed or [])}
+
+    # In non-strict editing mode, allow in-place updates to files explicitly edited via file tools
+    # as long as those files still exist and are non-empty.
+    checked_initial: dict[str, str] = {}
+    for rel_path, digest in initial_manifest.items():
+        if not strict_mode and rel_path in changed_norm and rel_path in current_manifest:
+            cur_fp = (workspace_root / rel_path).resolve()
+            if cur_fp.exists() and cur_fp.is_file() and cur_fp.stat().st_size > 0:
+                continue
+        checked_initial[rel_path] = digest
+
+    initial_counts = Counter(checked_initial.values())
+    current_counts = Counter(current_manifest.values())
+
+    paths_by_digest: dict[str, list[str]] = {}
+    for rel_path, digest in checked_initial.items():
+        paths_by_digest.setdefault(digest, []).append(rel_path)
+
+    missing_details: list[str] = []
+    missing_total = 0
+    for digest, needed in initial_counts.items():
+        have = current_counts.get(digest, 0)
+        if have < needed:
+            shortfall = needed - have
+            missing_total += shortfall
+            orig_paths = paths_by_digest.get(digest, [])
+            label = ", ".join(orig_paths[:3])
+            missing_details.append(f"{label} (sha256:{digest[:10]}..., missing {shortfall}/{needed})")
+
+    passed = missing_total == 0
+    return RunnableCheckResult(
+        criterion="No pre-existing workspace files were lost or overwritten (no-data-loss checksum invariant)",
+        command="invariant-check:no-data-loss",
+        passed=passed,
+        exit_code=0 if passed else 1,
+        output_preview=(
+            f"Verified all {len(checked_initial)} required pre-existing file checksum(s) preserved "
+            f"across {len(current_manifest)} current workspace file(s)."
+            if passed
+            else f"Missing {missing_total}/{len(checked_initial)} original checksum(s): {'; '.join(missing_details[:8])}"
+        ),
+        failure_reason=(
+            ""
+            if passed
+            else (
+                f"No-data-loss invariant failed: {missing_total} original file checksum(s) no longer exist "
+                f"anywhere in workspace/: {'; '.join(missing_details[:8])}. "
+                "Restore all missing/overwritten files so no original data is lost."
+            )
+        ),
+    )
+
+
 def execute_runnable_checks(
     checks: list[RunnableCheck],
     registry: ToolRegistry | None,
@@ -801,7 +918,8 @@ def execute_runnable_checks(
     """Execute planned runnable checks through the sandboxed run_shell tool."""
     if registry is None or ctx is None:
         return []
-    if not checks and not _REPORT_MD_PROMPT_RE.search(task_prompt or ""):
+    has_initial_manifest = bool(ctx.initial_checksum_manifest)
+    if not checks and not _REPORT_MD_PROMPT_RE.search(task_prompt or "") and not has_initial_manifest:
         return []
 
     results: list[RunnableCheckResult] = []
@@ -881,6 +999,18 @@ def execute_runnable_checks(
         ctx.workspace_root, task_prompt, audit_path, router=ctx.router
     )
     results.extend(report_checks)
+
+    # Append generic no-data-loss checksum invariant when workspace had pre-existing files before the task
+    if ctx.initial_checksum_manifest:
+        ndl = check_no_data_loss_invariant(
+            ctx.workspace_root,
+            ctx.initial_checksum_manifest,
+            task_prompt=task_prompt,
+            files_changed=ctx.files_changed,
+        )
+        if ndl is not None:
+            results.append(ndl)
+
     return results
 
 

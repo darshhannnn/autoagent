@@ -23,7 +23,12 @@ from autoagent.safety import (
 )
 from autoagent.schemas import Plan, TaskStatus, VerificationResult, utc_now_iso
 from autoagent.tools import ToolContext, ToolRegistry, build_default_registry
-from autoagent.verifier import Verifier, WorkspaceRegressionGuard, execute_runnable_checks
+from autoagent.verifier import (
+    Verifier,
+    WorkspaceRegressionGuard,
+    execute_runnable_checks,
+    snapshot_workspace_checksums,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -278,6 +283,18 @@ class AutonomousAgent:
         resumed_from_step: int | None = current_step_index if checkpoint else None
         ctx.files_changed = list(cp.get("files_changed", []))
 
+        # Capture pre-task workspace checksum manifest for the generic no-data-loss invariant
+        if isinstance(cp.get("initial_checksum_manifest"), dict):
+            initial_manifest: dict[str, str] = dict(cp["initial_checksum_manifest"])
+        else:
+            initial_manifest = snapshot_workspace_checksums(self.config.workspace_path)
+            if initial_manifest:
+                (task_dir / "initial_manifest.json").write_text(
+                    json.dumps(initial_manifest, indent=2, sort_keys=True),
+                    encoding="utf-8",
+                )
+        ctx.initial_checksum_manifest = initial_manifest
+
         planner = Planner(self.router, tool_names=self.registry.names())
         executor = Executor(self.router, self.registry, context_manager=context_mgr)
         verifier = Verifier(self.router)
@@ -309,11 +326,19 @@ class AutonomousAgent:
                 "elapsed_seconds": round(budget.elapsed_seconds, 2),
                 "replan_count": budget.replan_count,
                 "files_changed": list(ctx.files_changed),
+                "initial_checksum_manifest": dict(ctx.initial_checksum_manifest),
             }
             checkpoint_callback(state)
 
         try:
             audit_logger.log({"event": "task_started", "prompt": task_prompt, "resumed": bool(checkpoint)})
+            if initial_manifest:
+                audit_logger.log(
+                    {
+                        "event": "initial_manifest_captured",
+                        "file_count": len(initial_manifest),
+                    }
+                )
             self._emit("task_started", {"task_id": tid, "prompt": task_prompt, "resumed": bool(checkpoint)})
 
             # Initial planning if not already restored from checkpoint

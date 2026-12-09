@@ -92,6 +92,9 @@ def _command_matches_any_check(command: str, checks: list[RunnableCheck]) -> boo
 def _all_criteria_linked(plan: Plan, check_results: list[RunnableCheckResult]) -> bool:
     if not plan.success_criteria or not check_results:
         return False
+    # Never auto-complete solely from the passive no-data-loss invariant without at least one task check
+    if not any(not cr.command.startswith("invariant-check:") for cr in check_results):
+        return False
     return all(
         any(criterion_matches(crit, cr.criterion, check_command=cr.command) for cr in check_results)
         for crit in plan.success_criteria

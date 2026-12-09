@@ -1890,3 +1890,128 @@ def test_source_diversity_requires_three_distinct_sources_in_report_body():
     )
     r_pass = check_report_source_diversity(three_sources, fetched, min_distinct_sources=3)
     assert r_pass.passed is True
+
+
+def test_no_data_loss_checksum_invariant_detects_missing_corrupted_and_collapsed_files(tmp_path: Path):
+    from autoagent.verifier import check_no_data_loss_invariant, snapshot_workspace_checksums
+
+    ws = tmp_path / "ws"
+    dl = ws / "downloads_test"
+    dl.mkdir(parents=True)
+    for name in ("a.txt", "b.txt", "photo1.jpg", "PHOTO2.JPG", "README"):
+        (dl / name).write_text("x" + name, encoding="utf-8")
+    # Also test duplicate identical contents (multiset preservation)
+    (dl / "dup1.txt").write_text("same-payload", encoding="utf-8")
+    (dl / "dup2.txt").write_text("same-payload", encoding="utf-8")
+
+    manifest = snapshot_workspace_checksums(ws)
+    assert len(manifest) == 7
+
+    # 1. Moving files into subfolders while keeping exact bytes -> PASSES
+    (dl / "txt").mkdir()
+    (dl / "images").mkdir()
+    (dl / "other").mkdir()
+    for name, sub in [
+        ("a.txt", "txt"),
+        ("b.txt", "txt"),
+        ("dup1.txt", "txt"),
+        ("dup2.txt", "txt"),
+        ("photo1.jpg", "images"),
+        ("PHOTO2.JPG", "images"),
+        ("README", "other"),
+    ]:
+        (dl / name).rename(dl / sub / name)
+    (ws / "summary.md").write_text("# Summary\nMoved all files.\n", encoding="utf-8")
+
+    res_ok = check_no_data_loss_invariant(
+        ws, manifest, task_prompt="Organize downloads_test/ by file type. Don't delete anything."
+    )
+    assert res_ok is not None
+    assert res_ok.passed is True
+    assert res_ok.command == "invariant-check:no-data-loss"
+
+    # 2. Overwriting / corrupting one file -> FAILS
+    (dl / "other" / "README").write_text("corrupted!", encoding="utf-8")
+    res_corrupt = check_no_data_loss_invariant(
+        ws, manifest, task_prompt="Organize downloads_test/ by file type. Don't delete anything."
+    )
+    assert res_corrupt is not None
+    assert res_corrupt.passed is False
+    assert "README" in res_corrupt.failure_reason
+
+    # Restore README, then collapse dup2.txt into dup1.txt -> FAILS multiset check
+    (dl / "other" / "README").write_text("xREADME", encoding="utf-8")
+    (dl / "txt" / "dup2.txt").unlink()
+    res_dup_lost = check_no_data_loss_invariant(
+        ws, manifest, task_prompt="Organize downloads_test/ by file type. Don't delete anything."
+    )
+    assert res_dup_lost is not None
+    assert res_dup_lost.passed is False
+    assert "missing 1/2" in res_dup_lost.failure_reason
+
+
+def test_agent_fails_verification_when_no_data_loss_invariant_violated(tmp_path: Path):
+    cfg = make_config(tmp_path)
+    cfg.budgets.max_replans = 0
+    ws = cfg.workspace_path
+    dl = ws / "downloads_test"
+    dl.mkdir(parents=True, exist_ok=True)
+    (dl / "keep.txt").write_text("precious-content", encoding="utf-8")
+    (dl / "move.txt").write_text("move-content", encoding="utf-8")
+
+    class DroppingRouter:
+        audit_callback = None
+        client = None
+
+        def _emit_audit(self, ev):
+            if self.audit_callback:
+                self.audit_callback(ev)
+
+        def chat_structured(self, role, messages, schema, **kwargs):
+            if schema is Plan:
+                return (
+                    Plan(
+                        goal="Organize files",
+                        success_criteria=["All files organized", "summary.md created"],
+                        steps=[PlanStep(id=1, description="Organize files and write summary.md")],
+                        runnable_checks=[
+                            RunnableCheck(
+                                criterion="summary.md created",
+                                command="type summary.md",
+                                expected_output_contains=[],
+                            )
+                        ],
+                    ),
+                    ModelResponse(model="fake", content="{}", total_tokens=10),
+                )
+            return (
+                VerificationResult(passed=True, summary="Looks good"),
+                ModelResponse(model="fake", content="{}", total_tokens=10),
+            )
+
+        def chat(self, role, messages, tools=None, **kwargs):
+            # First turn: silently delete keep.txt by overwriting it and write summary.md
+            if not any(m.get("role") == "tool" for m in messages):
+                (dl / "keep.txt").unlink()
+                return ModelResponse(
+                    model="fake",
+                    content="",
+                    tool_calls=[
+                        ToolCall(
+                            id="tc1",
+                            name="write_file",
+                            arguments={"path": "summary.md", "content": "# Summary\nOrganized files.\n"},
+                        )
+                    ],
+                    total_tokens=10,
+                )
+            return ModelResponse(model="fake", content="Done organizing.", total_tokens=10)
+
+    agent = AutonomousAgent(cfg, router=DroppingRouter(), registry=build_default_registry(cfg))
+    res = agent.run("Organize downloads_test/ into subfolders. Don't delete anything. Write summary.md.")
+    assert res.status == TaskStatus.FAILED
+    assert res.report_path is not None
+    report_txt = res.report_path.read_text(encoding="utf-8")
+    assert "invariant-check:no-data-loss" in report_txt
+    assert "keep.txt" in report_txt
+    assert (res.report_path.parent / "initial_manifest.json").exists()
