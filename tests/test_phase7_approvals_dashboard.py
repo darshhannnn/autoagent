@@ -297,11 +297,11 @@ def test_live_dashboard_smoke_submit_approve_view_logs(tmp_path: Path):
             while time.monotonic() < deadline:
                 all_t = http.get("/api/tasks").json()
                 cur = next((t for t in all_t if t["id"] == tid), None)
-                if cur and cur["status"] in ("done", "failed"):
+                if cur and cur["status"] in ("done", "done_unverified", "failed"):
                     final_task = cur
                     break
                 time.sleep(0.1)
-            assert final_task is not None and final_task["status"] == "done", f"Unexpected task state: {final_task}"
+            assert final_task is not None and final_task["status"] in ("done", "done_unverified"), f"Unexpected task state: {final_task}"
             assert (cfg.task_workspace_path(tid) / "approved.txt").exists()
 
             # 5. View live logs and rendered report.md over HTTP
@@ -474,7 +474,7 @@ def test_live_telegram_approval_smoke_over_real_http(tmp_path: Path):
         res_ok = sched.run_once()
         th.join(timeout=5)
 
-        assert res_ok is not None and res_ok.status == TaskStatus.DONE
+        assert res_ok is not None and res_ok.status in (TaskStatus.DONE, TaskStatus.DONE_UNVERIFIED)
         assert (cfg.task_workspace_path(t_ok.id) / "tg_approved.txt").exists()
         assert any("autoagent Approval Required" in m["text"] for m in sent_messages)
         assert any(m["text"].startswith("Approved ") for m in sent_messages)

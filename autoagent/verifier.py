@@ -1257,17 +1257,21 @@ class Verifier:
                 if cr.failure_reason not in critic_result.flagged_claims:
                     critic_result.flagged_claims.append(cr.failure_reason)
 
-        # HARD GATE: Any failed OR unverified-invented runnable check cannot count toward done!
+        # HARD GATE: Any actual FAILED runnable check forces passed=False (cannot be done or done_unverified).
+        # Unverified checks (command exited cleanly, but planner invented expected strings not in prompt)
+        # or unverified criteria (judged by critic without a deterministic check) never count as fully
+        # verified `done`; when zero checks failed and the critic passed against the original prompt,
+        # they yield `passed=True, unverified=True` -> TaskStatus.DONE_UNVERIFIED.
         failed_checks = [cr for cr in check_results if not cr.passed and not cr.unverified]
         unverified_checks = [cr for cr in check_results if cr.unverified]
-        if failed_checks or unverified_checks:
+        unverified_criteria = [cr for cr in reconciled if cr.effective_status == "unverified"]
+
+        if failed_checks:
             critic_result.passed = False
+            critic_result.unverified = False
             fail_summaries = [
                 f"Check `{fc.command}` failed ({fc.failure_reason}). Output: {fc.output_preview[:250]}"
                 for fc in failed_checks
-            ] + [
-                f"Check `{uc.command}` unverified ({uc.failure_reason}). Output: {uc.output_preview[:250]}"
-                for uc in unverified_checks
             ]
             for fs in fail_summaries:
                 if fs not in critic_result.missing_or_failed:
@@ -1281,6 +1285,20 @@ class Verifier:
                 critic_result.suggested_fix = "Fix the code or checks so all grounded runnable checks pass: " + "; ".join(
                     fail_summaries
                 )
+        elif unverified_checks or unverified_criteria:
+            critic_result.unverified = True
+            if critic_result.passed:
+                unver_notes = [f"Check `{uc.command}` unverified ({uc.failure_reason})" for uc in unverified_checks]
+                for note in unver_notes:
+                    if note not in critic_result.missing_or_failed:
+                        critic_result.missing_or_failed.append(note)
+                if "unverified" not in (critic_result.summary or "").lower():
+                    critic_result.summary = (
+                        f"{critic_result.summary} (Completed as done_unverified: "
+                        f"{len(unverified_checks)} unverified check(s), {len(unverified_criteria)} unverified criterion/criteria.)"
+                    ).strip()
+        else:
+            critic_result.unverified = False
 
         return critic_result
 

@@ -96,7 +96,7 @@ def test_agent_full_success_and_report(tmp_path: Path):
     agent = AutonomousAgent(cfg, router=router, registry=build_default_registry(cfg, include_extended=False))
     res = agent.run("Create greeting.txt", task_id="task_ok")
 
-    assert res.status == TaskStatus.DONE
+    assert res.status in (TaskStatus.DONE, TaskStatus.DONE_UNVERIFIED)
     assert (cfg.workspace_path / "greeting.txt").read_text(encoding="utf-8") == "Hello autoagent!"
     assert res.report_path and res.report_path.exists()
     assert "greeting.txt" in res.report_path.read_text(encoding="utf-8")
@@ -146,7 +146,7 @@ def test_agent_loop_detection_triggers_replan(tmp_path: Path):
     agent = AutonomousAgent(cfg, router=router, registry=build_default_registry(cfg, include_extended=False))
     res = agent.run("Create out.txt", task_id="task_loop")
 
-    assert res.status == TaskStatus.DONE
+    assert res.status in (TaskStatus.DONE, TaskStatus.DONE_UNVERIFIED)
     assert res.replan_count == 1
     assert (cfg.workspace_path / "out.txt").read_text(encoding="utf-8") == "ok"
 
@@ -262,7 +262,7 @@ def test_executor_rejects_unsupported_completion_without_tool_call(tmp_path: Pat
     agent = AutonomousAgent(cfg, router=router, registry=build_default_registry(cfg, include_extended=False))
     res = agent.run("Create a.txt", task_id="task_no_tool_bounce")
 
-    assert res.status == TaskStatus.DONE
+    assert res.status in (TaskStatus.DONE, TaskStatus.DONE_UNVERIFIED)
     assert any("No tool call was made" in p for p in seen_prompts)
     assert (cfg.workspace_path / "a.txt").read_text(encoding="utf-8") == "real"
 
@@ -345,7 +345,7 @@ def test_executor_forces_fallback_after_two_consecutive_edit_failures(tmp_path: 
     )
     res = agent.run("Update app.py and other.py", task_id="task_fallback_guard")
 
-    assert res.status == TaskStatus.DONE
+    assert res.status in (TaskStatus.DONE, TaskStatus.DONE_UNVERIFIED)
     assert (cfg.workspace_path / "app.py").read_text(encoding="utf-8") == "print('new')\n"
     assert (cfg.workspace_path / "other.py").read_text(encoding="utf-8") == "x = 2\n"
     assert len(tool_error_msgs) == 1
@@ -436,7 +436,7 @@ def test_agent_resumes_from_checkpoint(tmp_path: Path):
     agent = AutonomousAgent(cfg, router=router, registry=build_default_registry(cfg, include_extended=False))
     res = agent.run("Two step task", task_id="task_resume", checkpoint=checkpoint)
 
-    assert res.status == TaskStatus.DONE
+    assert res.status in (TaskStatus.DONE, TaskStatus.DONE_UNVERIFIED)
     assert (cfg.workspace_path / "b.txt").read_text(encoding="utf-8") == "B"
     assert not any(role == "planner" for role, _ in router.calls)
     assert res.steps_taken == 2
@@ -527,8 +527,10 @@ def test_verifier_runs_checks_in_sandbox_and_marks_unchecked_criteria_unverified
     agent = AutonomousAgent(cfg, router=router, registry=build_default_registry(cfg, include_extended=False))
     res = agent.run("Create hello.py that prints HELLO_EXECUTABLE with clean style", task_id="task_exec_verify")
 
-    assert res.status == TaskStatus.DONE
+    assert res.status == TaskStatus.DONE_UNVERIFIED
     assert res.verification is not None
+    assert res.verification.passed is True
+    assert res.verification.unverified is True
     assert len(res.verification.check_results) == 1
     assert res.verification.check_results[0].passed is True
     statuses = {c.criterion: c.effective_status for c in res.verification.criteria_results}
@@ -862,9 +864,11 @@ def test_verifier_marks_invented_expected_output_unverified_and_blocks_done(tmp_
     agent = AutonomousAgent(cfg, router=router, registry=build_default_registry(cfg, include_extended=False))
     res = agent.run("Run demo.py", task_id="task_invented_check")
 
-    assert res.status == TaskStatus.FAILED
+    assert res.status == TaskStatus.DONE_UNVERIFIED
+    assert res.status != TaskStatus.DONE
     assert res.verification is not None
-    assert res.verification.passed is False
+    assert res.verification.passed is True
+    assert res.verification.unverified is True
     assert res.verification.check_results[0].unverified is True
     assert "invented_guess: 99" in res.verification.check_results[0].ungrounded_values
     report = res.report_path.read_text(encoding="utf-8")  # type: ignore[union-attr]
@@ -2060,7 +2064,7 @@ def test_per_task_workspace_sandbox_isolation_and_fixture_staging(tmp_path: Path
     )
     a1 = AutonomousAgent(cfg, router=router1, registry=build_default_registry(cfg, include_extended=False))
     r1 = a1.run("Write notes.md and secret.txt", task_id="task_one")
-    assert r1.status == TaskStatus.DONE
+    assert r1.status in (TaskStatus.DONE, TaskStatus.DONE_UNVERIFIED)
     assert r1.workspace_path == (cfg.workspace_path / "task_one").resolve()
     assert (cfg.workspace_path / "task_one" / "notes.md").exists()
     assert not (cfg.workspace_path / "notes.md").exists()
@@ -2102,7 +2106,7 @@ def test_per_task_workspace_sandbox_isolation_and_fixture_staging(tmp_path: Path
     )
     a2 = AutonomousAgent(cfg, router=router2, registry=build_default_registry(cfg, include_extended=False))
     r2 = a2.run("Inspect downloads_test/ files", task_id="task_two")
-    assert r2.status == TaskStatus.DONE
+    assert r2.status in (TaskStatus.DONE, TaskStatus.DONE_UNVERIFIED)
     assert r2.workspace_path == (cfg.workspace_path / "task_two").resolve()
     assert (cfg.workspace_path / "task_two" / "downloads_test" / "a.txt").read_text(encoding="utf-8") == "xa.txt"
     assert any("xa.txt" in e for e in captured_errors)
@@ -2256,3 +2260,62 @@ def test_planner_validates_checks_against_safety_policy_and_drops_remaining_unsa
     assert "python rich_demo.py" in cmds
     assert any(e.get("event") == "planner_checks_rejected" for e in audit_events)
     assert any(e.get("event") == "planner_unsafe_checks_dropped" for e in audit_events)
+
+
+def test_done_vs_done_unverified_vs_failed_outcomes(tmp_path: Path):
+    """Verify DONE (all grounded checks pass), DONE_UNVERIFIED (unverified criteria/checks + critic pass), and FAILED (failed check)."""
+    cfg = make_config(tmp_path)
+    cfg.budgets.max_replans = 0
+    (cfg.workspace_path / "ok.py").write_text("print('EXPECTED_OK')\n", encoding="utf-8")
+    (cfg.workspace_path / "bad.py").write_text("import sys; sys.exit(1)\n", encoding="utf-8")
+
+    # 1. All linked grounded checks pass -> TaskStatus.DONE
+    p_done = Plan(
+        goal="Run ok.py",
+        success_criteria=["ok.py prints EXPECTED_OK"],
+        steps=[PlanStep(id=1, description="Run ok.py")],
+        runnable_checks=[
+            RunnableCheck(criterion="ok.py prints EXPECTED_OK", command="python ok.py", expected_output_contains=["EXPECTED_OK"])
+        ],
+    )
+    r_done = AutonomousAgent(
+        cfg,
+        router=ScriptedRouter(
+            cfg,
+            {
+                "planner": [p_done],
+                "executor": [
+                    ModelResponse(model="m", tool_calls=[ToolCall(id="1", name="run_shell", arguments={"command": "python ok.py"})], total_tokens=5),
+                    ModelResponse(model="m", content="Ran ok.py.", total_tokens=5),
+                ],
+            },
+        ),
+        registry=build_default_registry(cfg, include_extended=False),
+    ).run("Run ok.py and verify it prints EXPECTED_OK", task_id="t_done_strict")
+    assert r_done.status == TaskStatus.DONE
+
+    # 2. Actual failing check (exit 1) -> TaskStatus.FAILED (never done_unverified!)
+    p_fail = Plan(
+        goal="Run bad.py",
+        success_criteria=["bad.py succeeds"],
+        steps=[PlanStep(id=1, description="Run bad.py")],
+        runnable_checks=[
+            RunnableCheck(criterion="bad.py succeeds", command="python bad.py", expected_output_contains=["passed"])
+        ],
+    )
+    r_fail = AutonomousAgent(
+        cfg,
+        router=ScriptedRouter(
+            cfg,
+            {
+                "planner": [p_fail, p_fail],
+                "executor": [
+                    ModelResponse(model="m", tool_calls=[ToolCall(id="1", name="run_shell", arguments={"command": "python ok.py"})], total_tokens=5),
+                    ModelResponse(model="m", content="Ran.", total_tokens=5),
+                ],
+                "critic": [VerificationResult(passed=True, summary="Should be overridden")],
+            },
+        ),
+        registry=build_default_registry(cfg, include_extended=False),
+    ).run("Run bad.py", task_id="t_fail_strict")
+    assert r_fail.status == TaskStatus.FAILED

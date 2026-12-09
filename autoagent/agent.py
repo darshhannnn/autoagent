@@ -563,14 +563,16 @@ class AutonomousAgent:
                                 },
                             )
 
-                            # Build actual-vs-expected diff and fail/replan immediately if any check did not pass
-                            non_passing = [c for c in precomputed_checks if not c.passed]
-                            if non_passing:
+                            # Build actual-vs-expected diff and fail/replan immediately ONLY for actual FAILED checks
+                            # (checks that are strictly `unverified` because the planner invented expected substrings
+                            # while the command exited 0 proceed to critic verification -> `done_unverified` if valid).
+                            hard_failed = [c for c in precomputed_checks if not c.passed and not c.unverified]
+                            if hard_failed:
                                 diff_lines: list[str] = []
                                 for idx, chk_res in enumerate(precomputed_checks):
-                                    if chk_res.passed:
+                                    if chk_res.passed or chk_res.unverified:
                                         continue
-                                    status_tag = "UNVERIFIED" if chk_res.unverified else "FAILED"
+                                    status_tag = "FAILED"
                                     if idx < len(plan.runnable_checks):
                                         chk_cfg = plan.runnable_checks[idx]
                                         diff_lines.append(
@@ -588,8 +590,8 @@ class AutonomousAgent:
                                         )
                                 draft_verif = VerificationResult(
                                     passed=False,
-                                    summary=f"Early executable checks failed ({len(non_passing)}/{len(precomputed_checks)}).",
-                                    missing_or_failed=[f"`{c.command}`: {c.failure_reason}" for c in non_passing],
+                                    summary=f"Early executable checks failed ({len(hard_failed)}/{len(precomputed_checks)}).",
+                                    missing_or_failed=[f"`{c.command}`: {c.failure_reason}" for c in hard_failed],
                                     suggested_fix="Fix the implementation so actual output matches expected output:\n"
                                     + "\n".join(diff_lines),
                                 )
@@ -599,7 +601,7 @@ class AutonomousAgent:
 
                                 # No-progress detector: stop early if two consecutive attempts fail identically
                                 cur_sig = tuple(
-                                    sorted((c.command.strip().lower(), c.failure_reason.strip()) for c in non_passing)
+                                    sorted((c.command.strip().lower(), c.failure_reason.strip()) for c in hard_failed)
                                 )
                                 if prev_failed_check_sig is not None and cur_sig == prev_failed_check_sig:
                                     detail = "; ".join(f"`{cmd}`: {err}" for cmd, err in cur_sig)
@@ -641,7 +643,9 @@ class AutonomousAgent:
                         self._emit("verified", {"task_id": tid, "result": verification.model_dump()})
 
                         if verification.passed:
-                            final_status = TaskStatus.DONE
+                            final_status = (
+                                TaskStatus.DONE_UNVERIFIED if verification.unverified else TaskStatus.DONE
+                            )
                             final_summary = verification.summary
                             break
 

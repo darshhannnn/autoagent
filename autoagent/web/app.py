@@ -40,6 +40,7 @@ _INDEX_HTML = """<!doctype html>
     .st-running { background:#082f49; color:#38bdf8; }
     .st-blocked { background:#4a044e; color:#f0abfc; }
     .st-done { background:#052e16; color:#4ade80; }
+    .st-done_unverified { background:#422006; color:#fde047; }
     .st-failed { background:#450a0a; color:#f87171; }
     .st-cancelled { background:#1e293b; color:#94a3b8; }
     .log-box { background:#0b1220; border:1px solid var(--border); border-radius:8px; padding:10px; max-height:520px; overflow:auto; font-family: ui-monospace, Consolas, monospace; font-size:0.8rem; white-space:pre-wrap; }

@@ -152,7 +152,7 @@ def test_scheduler_runs_and_recovers_checkpoint(tmp_path: Path):
     assert recovered == ["t_rec"]
 
     res = sched.run_once()
-    assert res is not None and res.status == TaskStatus.DONE
+    assert res is not None and res.status in (TaskStatus.DONE, TaskStatus.DONE_UNVERIFIED)
     assert (cfg.task_workspace_path("t_rec") / "step2.txt").read_text(encoding="utf-8") == "resumed!"
 
 
@@ -339,7 +339,7 @@ scheduler:
             deadline = time.monotonic() + 20
             while time.monotonic() < deadline:
                 t_now = queue.get_task(task.id)
-                if t_now and t_now.status in (TaskStatus.DONE, TaskStatus.FAILED):
+                if t_now and t_now.status in (TaskStatus.DONE, TaskStatus.DONE_UNVERIFIED, TaskStatus.FAILED):
                     break
                 time.sleep(0.2)
         finally:
@@ -351,7 +351,7 @@ scheduler:
 
         final = queue.get_task(task.id)
         assert final is not None
-        assert final.status == TaskStatus.DONE, f"Expected DONE, got {final.status} (error={final.error})"
+        assert final.status in (TaskStatus.DONE, TaskStatus.DONE_UNVERIFIED), f"Expected DONE/DONE_UNVERIFIED, got {final.status} (error={final.error})"
         assert final.retries == 1
         assert state["plan_calls"] == 1  # Resumed without replanning from scratch!
         assert (task_ws / "part1.txt").read_text(encoding="utf-8") == "one"
@@ -559,7 +559,7 @@ scheduler:
             deadline = time.monotonic() + 25
             while time.monotonic() < deadline:
                 t_now = queue.get_task(task.id)
-                if t_now and t_now.status in (TaskStatus.DONE, TaskStatus.FAILED):
+                if t_now and t_now.status in (TaskStatus.DONE, TaskStatus.DONE_UNVERIFIED, TaskStatus.FAILED):
                     break
                 time.sleep(0.2)
         finally:
@@ -568,7 +568,7 @@ scheduler:
 
         final = queue.get_task(task.id)
         assert final is not None
-        assert final.status == TaskStatus.DONE, f"Expected DONE, got {final.status} ({final.error})"
+        assert final.status in (TaskStatus.DONE, TaskStatus.DONE_UNVERIFIED), f"Expected DONE/DONE_UNVERIFIED, got {final.status} ({final.error})"
         assert final.retries == 1
         assert state["plan_calls"] == 1
         assert state["step1_calls"] == 1  # Step 1 did NOT re-run!
@@ -787,11 +787,11 @@ scheduler:
             final = None
             while time.monotonic() < deadline:
                 cur = queue.get_task(task.id)
-                if cur and cur.status in (TaskStatus.DONE, TaskStatus.FAILED):
+                if cur and cur.status in (TaskStatus.DONE, TaskStatus.DONE_UNVERIFIED, TaskStatus.FAILED):
                     final = cur
                     break
                 time.sleep(0.2)
-            assert final is not None and final.status == TaskStatus.DONE, f"Unexpected recovered status: {final}"
+            assert final is not None and final.status in (TaskStatus.DONE, TaskStatus.DONE_UNVERIFIED), f"Unexpected recovered status: {final}"
         finally:
             kill_process_tree(proc2.pid)
             try:
@@ -907,7 +907,7 @@ def test_daemon_approval_timeout_fails_pip_task_safely_without_blocking_queue(tm
     assert len(apprs) == 1
     assert apprs[0].status == ApprovalStatus.TIMEOUT
 
-    assert r2 is not None and r2.status == TaskStatus.DONE
+    assert r2 is not None and r2.status in (TaskStatus.DONE, TaskStatus.DONE_UNVERIFIED)
     assert (cfg.task_workspace_path(t_next.id) / "hello.txt").read_text(encoding="utf-8").strip() == "hello"
     assert queue.get_task(t_pip.id).status == TaskStatus.FAILED  # type: ignore[union-attr]
-    assert queue.get_task(t_next.id).status == TaskStatus.DONE  # type: ignore[union-attr]
+    assert queue.get_task(t_next.id).status in (TaskStatus.DONE, TaskStatus.DONE_UNVERIFIED)  # type: ignore[union-attr]

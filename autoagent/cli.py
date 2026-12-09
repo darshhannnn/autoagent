@@ -29,6 +29,7 @@ def _status_style(status: str) -> str:
         "running": "cyan",
         "blocked": "magenta",
         "done": "green",
+        "done_unverified": "yellow",
         "failed": "red",
         "cancelled": "dim",
         "approved": "green",
@@ -203,7 +204,7 @@ def cmd_run(
         summary_body += f"\n[bold red]Error:[/] {res.error}"
     console.print(Panel(summary_body, title=f"Task {record.id} Summary", border_style=style))
 
-    if res.status != TaskStatus.DONE:
+    if res.status not in (TaskStatus.DONE, TaskStatus.DONE_UNVERIFIED):
         raise typer.Exit(code=1)
 
 

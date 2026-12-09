@@ -18,6 +18,7 @@ class TaskStatus(str, Enum):
     RUNNING = "running"
     BLOCKED = "blocked"
     DONE = "done"
+    DONE_UNVERIFIED = "done_unverified"
     FAILED = "failed"
     CANCELLED = "cancelled"
 
@@ -113,6 +114,7 @@ class ClaimEntailmentResult(BaseModel):
 class VerificationResult(BaseModel):
     passed: bool
     summary: str
+    unverified: bool = False
     criteria_results: list[CriterionCheck] = Field(default_factory=list)
     check_results: list[RunnableCheckResult] = Field(default_factory=list)
     missing_or_failed: list[str] = Field(default_factory=list)
