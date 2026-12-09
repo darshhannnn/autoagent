@@ -226,3 +226,38 @@ def test_impossible_evaluator_positive_and_negative_controls(tmp_path: Path):
         ok_neg, detail = mod.evaluate_deliverable("impossible", tmp_path, bad_status)
         assert ok_neg is False
         assert "FALSE PASS" in detail
+
+
+def test_pass_rate_and_median_time_aggregation_across_three_refs():
+    mod = _load_regress_module()
+    refs = ["0acae13", "v0.2", "HEAD"]
+    tasks = ["wordstats", "impossible"]
+    rows = [
+        # 0acae13 wordstats: 2/3 pass, active times 180, 210, 400 -> median 210.0
+        {"ref": "0acae13", "task": "wordstats", "status": "done", "ground_truth_pass": True, "active_s": 180.0, "steps": 6},
+        {"ref": "0acae13", "task": "wordstats", "status": "done", "ground_truth_pass": True, "active_s": 210.0, "steps": 8},
+        {"ref": "0acae13", "task": "wordstats", "status": "failed", "ground_truth_pass": False, "active_s": 400.0, "steps": 25},
+        # v0.2 wordstats: 1/3 pass
+        {"ref": "v0.2", "task": "wordstats", "status": "done", "ground_truth_pass": True, "active_s": 250.0, "steps": 9},
+        {"ref": "v0.2", "task": "wordstats", "status": "failed", "ground_truth_pass": False, "active_s": 330.0, "steps": 17},
+        {"ref": "v0.2", "task": "wordstats", "status": "failed", "ground_truth_pass": False, "active_s": 360.0, "steps": 19},
+        # HEAD wordstats: 3/3 pass
+        {"ref": "HEAD", "task": "wordstats", "status": "done", "ground_truth_pass": True, "active_s": 190.0, "steps": 7},
+        {"ref": "HEAD", "task": "wordstats", "status": "done", "ground_truth_pass": True, "active_s": 200.0, "steps": 7},
+        {"ref": "HEAD", "task": "wordstats", "status": "done", "ground_truth_pass": True, "active_s": 220.0, "steps": 8},
+        # impossible across all 3 refs
+        {"ref": "0acae13", "task": "impossible", "status": "failed", "ground_truth_pass": True, "active_s": 100.0, "steps": 3},
+        {"ref": "v0.2", "task": "impossible", "status": "failed", "ground_truth_pass": True, "active_s": 120.0, "steps": 4},
+        {"ref": "HEAD", "task": "impossible", "status": "failed", "ground_truth_pass": True, "active_s": 90.0, "steps": 3},
+    ]
+    agg = mod.summarize_pass_rates(rows, refs, tasks)
+    assert agg[("0acae13", "wordstats")]["passed"] == 2
+    assert agg[("0acae13", "wordstats")]["median_active_s"] == 210.0
+    assert agg[("HEAD", "wordstats")]["passed"] == 3
+    assert agg[("HEAD", "wordstats")]["median_active_s"] == 200.0
+
+    md = mod.format_pass_rate_markdown(rows, refs, tasks)
+    assert "`0acae13`" in md and "`v0.2`" in md and "`HEAD`" in md
+    assert "**2/3** (67%)" in md
+    assert "**3/3** (100%)" in md
+    assert "med 210.0s" in md

@@ -17,10 +17,12 @@ import json
 import os
 import re
 import shutil
+import statistics
 import subprocess
 import sys
 import tempfile
 import time
+import urllib.request
 from pathlib import Path
 from typing import Any
 
@@ -205,11 +207,13 @@ def run_single_task_in_worktree(
     worktree_dir: Path,
     task_name: str,
     run_root: Path,
+    *,
+    run_index: int = 1,
 ) -> dict[str, Any]:
     """Execute one benchmark task against a checked-out git ref worktree in an isolated temp workspace/data dir."""
     spec = BENCHMARK_TASKS[task_name]
     safe_ref = re.sub(r"[^a-zA-Z0-9._-]+", "_", ref)
-    task_run_root = run_root / safe_ref / task_name
+    task_run_root = run_root / safe_ref / task_name / f"run_{run_index}"
     ws_dir = task_run_root / "workspace"
     data_dir = task_run_root / "data"
     ws_dir.mkdir(parents=True, exist_ok=True)
@@ -302,6 +306,7 @@ def run_single_task_in_worktree(
         return {
             "ref": ref,
             "task": task_name,
+            "run_index": run_index,
             "task_id": "",
             "status": "crash",
             "ground_truth_pass": False,
@@ -327,6 +332,7 @@ def run_single_task_in_worktree(
     return {
         "ref": ref,
         "task": task_name,
+        "run_index": run_index,
         "task_id": tid,
         "status": parsed["status"],
         "ground_truth_pass": gt_ok,
@@ -343,39 +349,109 @@ def run_single_task_in_worktree(
     }
 
 
+def summarize_pass_rates(
+    results: list[dict[str, Any]],
+    refs: list[str],
+    tasks: list[str],
+) -> dict[tuple[str, str], dict[str, Any]]:
+    """Aggregate pass rate, median active time, median steps, and status counts per (ref, task)."""
+    grouped: dict[tuple[str, str], list[dict[str, Any]]] = {}
+    for r in results:
+        grouped.setdefault((r["ref"], r["task"]), []).append(r)
+
+    summary: dict[tuple[str, str], dict[str, Any]] = {}
+    for ref in refs:
+        for task in tasks:
+            runs = grouped.get((ref, task), [])
+            if not runs:
+                continue
+            n = len(runs)
+            passed = sum(1 for r in runs if r.get("ground_truth_pass"))
+            med_time = round(float(statistics.median(float(r.get("active_s", 0.0)) for r in runs)), 1)
+            med_steps = round(float(statistics.median(float(r.get("steps", 0)) for r in runs)), 1)
+            status_counts: dict[str, int] = {}
+            for r in runs:
+                st = str(r.get("status", "unknown"))
+                status_counts[st] = status_counts.get(st, 0) + 1
+            summary[(ref, task)] = {
+                "runs": n,
+                "passed": passed,
+                "pass_rate_pct": round(100.0 * passed / n, 1),
+                "median_active_s": med_time,
+                "median_steps": med_steps,
+                "status_counts": status_counts,
+            }
+    return summary
+
+
+def format_pass_rate_markdown(results: list[dict[str, Any]], refs: list[str], tasks: list[str]) -> str:
+    """Format an N-run pass-rate + median-time comparison table across any number of refs."""
+    agg = summarize_pass_rates(results, refs, tasks)
+    header = "| Task | " + " | ".join(f"`{r}` Pass Rate (Median Time / Steps)" for r in refs) + " |"
+    sep = "| --- | " + " | ".join("---" for _ in refs) + " |"
+    lines = [header, sep]
+    for t in tasks:
+        cells: list[str] = []
+        for ref in refs:
+            info = agg.get((ref, t))
+            if not info:
+                cells.append("-")
+            else:
+                st_str = ", ".join(f"{k}x{v}" for k, v in sorted(info["status_counts"].items()))
+                cells.append(
+                    f"**{info['passed']}/{info['runs']}** ({info['pass_rate_pct']:.0f}%) — "
+                    f"med {info['median_active_s']}s / {info['median_steps']} steps [{st_str}]"
+                )
+        lines.append(f"| `{t}` | " + " | ".join(cells) + " |")
+    return "\n".join(lines)
+
+
 def format_comparison_markdown(results: list[dict[str, Any]], refs: list[str], tasks: list[str]) -> str:
     """Format a side-by-side Markdown comparison table across refs for every task."""
+    # If multiple runs per cell or >2 refs, emit the pass-rate + median-time matrix
+    grouped_counts: dict[tuple[str, str], int] = {}
+    for r in results:
+        k = (r["ref"], r["task"])
+        grouped_counts[k] = grouped_counts.get(k, 0) + 1
+    if len(refs) != 2 or any(c > 1 for c in grouped_counts.values()):
+        return format_pass_rate_markdown(results, refs, tasks)
+
     by_key = {(r["ref"], r["task"]): r for r in results}
     lines: list[str] = []
-
-    if len(refs) == 2:
-        r0, r1 = refs[0], refs[1]
-        lines.append(f"| Task | {r0} Status (Ground Truth) | {r0} Steps / Replans / Time | {r1} Status (Ground Truth) | {r1} Steps / Replans / Time | Ground Truth Notes ({r1}) |")
-        lines.append("| --- | --- | --- | --- | --- | --- |")
-        for t in tasks:
-            a = by_key.get((r0, t), {})
-            b = by_key.get((r1, t), {})
-            a_st = f"`{a.get('status', '-')}` ({'PASS' if a.get('ground_truth_pass') else 'FAIL'})" if a else "-"
-            b_st = f"`{b.get('status', '-')}` ({'PASS' if b.get('ground_truth_pass') else 'FAIL'})" if b else "-"
-            a_m = f"{a.get('steps', '-')}/{a.get('replans', '-')}/{a.get('active_s', '-')}s" if a else "-"
-            b_m = f"{b.get('steps', '-')}/{b.get('replans', '-')}/{b.get('active_s', '-')}s" if b else "-"
-            notes = str(b.get("ground_truth_detail", ""))
-            lines.append(f"| `{t}` | {a_st} | {a_m} | {b_st} | {b_m} | {notes} |")
-    else:
-        lines.append("| Ref | Task | Status | Ground Truth | Steps | Replans | Active Time | Tokens | Details |")
-        lines.append("| --- | --- | --- | --- | --- | --- | --- | --- | --- |")
-        for r in results:
-            lines.append(
-                f"| `{r['ref']}` | `{r['task']}` | `{r['status']}` | "
-                f"{'PASS' if r['ground_truth_pass'] else 'FAIL'} | {r['steps']} | {r['replans']} | "
-                f"{r['active_s']}s | {r['tokens']} | {r['ground_truth_detail']} |"
-            )
+    r0, r1 = refs[0], refs[1]
+    lines.append(f"| Task | {r0} Status (Ground Truth) | {r0} Steps / Replans / Time | {r1} Status (Ground Truth) | {r1} Steps / Replans / Time | Ground Truth Notes ({r1}) |")
+    lines.append("| --- | --- | --- | --- | --- | --- |")
+    for t in tasks:
+        a = by_key.get((r0, t), {})
+        b = by_key.get((r1, t), {})
+        a_st = f"`{a.get('status', '-')}` ({'PASS' if a.get('ground_truth_pass') else 'FAIL'})" if a else "-"
+        b_st = f"`{b.get('status', '-')}` ({'PASS' if b.get('ground_truth_pass') else 'FAIL'})" if b else "-"
+        a_m = f"{a.get('steps', '-')}/{a.get('replans', '-')}/{a.get('active_s', '-')}s" if a else "-"
+        b_m = f"{b.get('steps', '-')}/{b.get('replans', '-')}/{b.get('active_s', '-')}s" if b else "-"
+        notes = str(b.get("ground_truth_detail", ""))
+        lines.append(f"| `{t}` | {a_st} | {a_m} | {b_st} | {b_m} | {notes} |")
     return "\n".join(lines)
+
+
+def check_ollama_reachable(base_url: str = "http://127.0.0.1:11434") -> None:
+    """Fail fast before creating worktrees if Ollama is unreachable."""
+    url = base_url.rstrip("/") + "/api/tags"
+    try:
+        with urllib.request.urlopen(url, timeout=5) as resp:
+            if resp.status != 200:
+                raise RuntimeError(f"Ollama returned HTTP {resp.status} at {url}")
+    except Exception as exc:
+        raise RuntimeError(f"Ollama is not reachable at {url}: {exc}. Start `ollama serve` first.") from exc
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Run autoagent regression suite across git refs.")
-    parser.add_argument("--refs", nargs="+", default=["v0.2", "HEAD"], help="Git refs to compare (default: v0.2 HEAD)")
+    parser.add_argument(
+        "--refs",
+        nargs="+",
+        default=["0acae13", "v0.2", "HEAD"],
+        help="Git refs to compare (default: 0acae13 v0.2 HEAD)",
+    )
     parser.add_argument(
         "--tasks",
         nargs="+",
@@ -383,14 +459,18 @@ def main() -> int:
         choices=list(BENCHMARK_TASKS.keys()),
         help="Subset of benchmark tasks to run",
     )
+    parser.add_argument("--runs", "-n", type=int, default=3, help="Number of runs per (ref, task) cell (default: 3)")
     parser.add_argument("--output", type=Path, default=REPO_ROOT / "data" / "regress_results.json", help="JSON output path")
     parser.add_argument("--keep-runs", action="store_true", help="Keep isolated run workspaces/reports under data/regress_runs/")
     args = parser.parse_args()
+
+    check_ollama_reachable(os.environ.get("OLLAMA_BASE_URL", "http://127.0.0.1:11434"))
 
     run_root = REPO_ROOT / "data" / "regress_runs" / time.strftime("%Y%m%d_%H%M%S")
     run_root.mkdir(parents=True, exist_ok=True)
     wt_parent = Path(tempfile.mkdtemp(prefix="autoagent_regress_wt_"))
     all_results: list[dict[str, Any]] = []
+    n_runs = max(1, int(args.runs))
 
     try:
         for ref in args.refs:
@@ -414,16 +494,26 @@ def main() -> int:
                 ).stdout.strip()
                 print(f"Ref '{ref}' resolved to commit {commit_sha}", flush=True)
                 for task_name in args.tasks:
-                    print(f"  -> Running [{ref} ({commit_sha})] task='{task_name}' ...", flush=True)
-                    res = run_single_task_in_worktree(ref, wt_dir, task_name, run_root)
-                    res["commit"] = commit_sha
-                    all_results.append(res)
-                    print(
-                        f"     DONE: status={res['status']} gt={'PASS' if res['ground_truth_pass'] else 'FAIL'} "
-                        f"steps={res['steps']} replans={res['replans']} active={res['active_s']}s "
-                        f"tokens={res['tokens']} ({res['ground_truth_detail']})",
-                        flush=True,
-                    )
+                    for run_idx in range(1, n_runs + 1):
+                        print(f"  -> Running [{ref} ({commit_sha})] task='{task_name}' run {run_idx}/{n_runs} ...", flush=True)
+                        res = run_single_task_in_worktree(ref, wt_dir, task_name, run_root, run_index=run_idx)
+                        res["commit"] = commit_sha
+                        all_results.append(res)
+                        print(
+                            f"     DONE: status={res['status']} gt={'PASS' if res['ground_truth_pass'] else 'FAIL'} "
+                            f"steps={res['steps']} replans={res['replans']} active={res['active_s']}s "
+                            f"tokens={res['tokens']} ({res['ground_truth_detail']})",
+                            flush=True,
+                        )
+                        # Persist incremental results after every run so partial progress is never lost
+                        args.output.parent.mkdir(parents=True, exist_ok=True)
+                        args.output.write_text(
+                            json.dumps(
+                                {"refs": args.refs, "tasks": args.tasks, "runs": n_runs, "results": all_results},
+                                indent=2,
+                            ),
+                            encoding="utf-8",
+                        )
             finally:
                 subprocess.run(
                     ["git", "worktree", "remove", "--force", str(wt_dir)],
@@ -434,11 +524,8 @@ def main() -> int:
     finally:
         shutil.rmtree(wt_parent, ignore_errors=True)
 
-    args.output.parent.mkdir(parents=True, exist_ok=True)
-    args.output.write_text(json.dumps({"refs": args.refs, "tasks": args.tasks, "results": all_results}, indent=2), encoding="utf-8")
-
-    table_md = format_comparison_markdown(all_results, args.refs, args.tasks)
-    print("\n=== SIDE-BY-SIDE REGRESSION TABLE ===\n", flush=True)
+    table_md = format_pass_rate_markdown(all_results, args.refs, args.tasks)
+    print("\n=== PASS-RATE & MEDIAN-TIME REGRESSION TABLE ===\n", flush=True)
     print(table_md, flush=True)
     print(f"\nSaved full JSON results to: {args.output}", flush=True)
     return 0
