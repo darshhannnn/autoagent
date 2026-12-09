@@ -12,7 +12,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-from autoagent.safety import build_scrubbed_env
+from autoagent.safety import build_scrubbed_env, workspace_venv_python
 from autoagent.schemas import ToolResult
 from autoagent.tools import ToolContext, tool
 
@@ -110,10 +110,12 @@ def _check_python_syntax_and_imports(workspace_root: Path, path: Path, content: 
 
     # 2. Sandboxed subprocess import check (scrubbed env + cwd=workspace_root + PYTHONPATH=workspace_root)
     env = build_scrubbed_env(Path(sys.executable).resolve().parent, workspace_root=workspace_root)
+    ws_venv_py = workspace_venv_python(workspace_root)
+    py_exe = str(ws_venv_py) if ws_venv_py.exists() else sys.executable
     has_side_effects = _has_top_level_side_effects(tree)
 
     if dotted and not has_side_effects and path.stem != "__main__":
-        check_cmd = [sys.executable, "-c", "import importlib, sys; importlib.import_module(sys.argv[1])", dotted]
+        check_cmd = [py_exe, "-c", "import importlib, sys; importlib.import_module(sys.argv[1])", dotted]
     else:
         # Execute only top-level import statements so side-effectful scripts aren't run on write
         import_lines: list[str] = []
@@ -130,7 +132,7 @@ def _check_python_syntax_and_imports(workspace_root: Path, path: Path, content: 
                     import_lines.append(ast.unparse(stmt))
         if not import_lines:
             return ""
-        check_cmd = [sys.executable, "-c", "\n".join(import_lines)]
+        check_cmd = [py_exe, "-c", "\n".join(import_lines)]
 
     try:
         proc = subprocess.run(

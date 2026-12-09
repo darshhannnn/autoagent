@@ -313,15 +313,43 @@ class Executor:
                     if on_event:
                         on_event("tool_end", {"step_id": step.id, **call_entry})
 
-                    # Handle approval denial:
-                    # - In non-interactive mode (or denied package installs), return a recoverable tool error
-                    #   so the executor can switch to safe workspace tools (e.g. write_file) instead of aborting.
+                    # Handle approval denial / timeout:
+                    # - On approval TIMEOUT (e.g. unanswered daemon approval), fail the step safely right away
+                    #   so the queue never stalls or loops waiting on repeated timeouts.
+                    # - On denied package install, record ctx.denied_pkg_install so a retry never re-prompts/loops;
+                    #   return a recoverable error on the first denial so the executor can adapt or report STEP_FAILED.
+                    # - In non-interactive mode, a denial on a restricted command returns a recoverable tool error.
                     # - In interactive mode, an explicit user denial on a destructive command aborts safely.
                     if tool_res.metadata.get("approval_required") and not tool_res.metadata.get("approved"):
                         cmd_str = str(tc.arguments.get("command", "")).lower()
                         is_pkg_install = tc.name == "run_shell" and any(
-                            tok in cmd_str for tok in ("pip install", "uv pip install", "uv install", "npm install")
+                            tok in cmd_str
+                            for tok in ("pip install", "pip3 install", "uv pip install", "uv install", "npm install")
                         )
+                        approval_timed_out = bool(
+                            tool_res.metadata.get("approval_timed_out")
+                            or tool_res.metadata.get("approval_status") == "timeout"
+                        )
+                        if approval_timed_out:
+                            return StepExecutionOutcome(
+                                step_id=step.id,
+                                description=step.description,
+                                success=False,
+                                error=tool_res.error or "Approval timed out; failing step safely without blocking queue.",
+                                tool_calls=recorded_calls,
+                                tokens_used=step_tokens,
+                                approval_denied=True,
+                            )
+                        if tool_res.metadata.get("repeat_denied"):
+                            return StepExecutionOutcome(
+                                step_id=step.id,
+                                description=step.description,
+                                success=False,
+                                error=tool_res.error or "Repeated attempt after package installation denial; aborting cleanly.",
+                                tool_calls=recorded_calls,
+                                tokens_used=step_tokens,
+                                approval_denied=True,
+                            )
                         if not is_pkg_install and not ctx.non_interactive:
                             return StepExecutionOutcome(
                                 step_id=step.id,
@@ -334,9 +362,12 @@ class Executor:
                             )
                         last_tool_failed = True
                         if is_pkg_install:
+                            ctx.denied_pkg_install = True
                             guidance = (
-                                "Package installation was not approved. Do NOT attempt to install packages; "
-                                "instead solve this using Python standard library modules or packages already installed."
+                                "Package installation was denied. Do NOT attempt to run pip install again. "
+                                "Either solve this using Python standard library / already-installed packages, "
+                                "or if the requested package is strictly required and unavailable, respond with "
+                                "STEP_FAILED explaining that package installation was denied."
                             )
                         else:
                             guidance = (

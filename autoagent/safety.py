@@ -391,7 +391,50 @@ _SCRUBBED_ENV_ALLOWLIST = (
     "SSL_CERT_FILE",
     "SSL_CERT_DIR",
     "VIRTUAL_ENV",
+    "APPDATA",
+    "LOCALAPPDATA",
+    "USERPROFILE",
+    "HOMEDRIVE",
+    "HOMEPATH",
+    "PROGRAMDATA",
+    "PROGRAMFILES",
+    "COMMONPROGRAMFILES",
 )
+
+
+def workspace_venv_dir(workspace_root: Path) -> Path:
+    """Return the path to the isolated virtual environment inside workspace/."""
+    return workspace_root.resolve() / ".venv"
+
+
+def workspace_venv_python(workspace_root: Path) -> Path:
+    """Return the path to the Python interpreter inside workspace/.venv."""
+    venv_dir = workspace_venv_dir(workspace_root)
+    if sys.platform == "win32":
+        return venv_dir / "Scripts" / "python.exe"
+    return venv_dir / "bin" / "python"
+
+
+def ensure_workspace_venv(workspace_root: Path) -> Path:
+    """Create an isolated venv inside workspace/.venv on first need and return its python executable."""
+    venv_dir = workspace_venv_dir(workspace_root)
+    venv_py = workspace_venv_python(workspace_root)
+    if venv_py.exists():
+        return venv_py
+
+    venv_dir.parent.mkdir(parents=True, exist_ok=True)
+    proc = subprocess.run(
+        [sys.executable, "-m", "venv", str(venv_dir)],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=120,
+    )
+    if proc.returncode != 0 or not venv_py.exists():
+        err = (proc.stderr or proc.stdout or "").strip()
+        raise RuntimeError(f"Failed to create workspace venv at {venv_dir}: {err}")
+    return venv_py
 
 
 def build_scrubbed_env(
@@ -406,16 +449,30 @@ def build_scrubbed_env(
         if key in current_ci and current_ci[key]:
             clean[key] = current_ci[key]
 
+    path_entries: list[str] = []
+    if workspace_root is not None:
+        ws_venv_py = workspace_venv_python(workspace_root)
+        if ws_venv_py.exists():
+            path_entries.append(str(ws_venv_py.parent.resolve()))
+            clean["VIRTUAL_ENV"] = str(workspace_venv_dir(workspace_root))
+
     if python_bin_dir is not None:
         bin_str = str(python_bin_dir.resolve())
+        if bin_str not in path_entries:
+            path_entries.append(bin_str)
+
+    if path_entries:
         existing_path = clean.get("PATH", "")
-        clean["PATH"] = f"{bin_str}{os.pathsep}{existing_path}" if existing_path else bin_str
+        prefix = os.pathsep.join(path_entries)
+        clean["PATH"] = f"{prefix}{os.pathsep}{existing_path}" if existing_path else prefix
 
     if workspace_root is not None:
         clean["PYTHONPATH"] = str(workspace_root.resolve())
 
     clean["PYTHONIOENCODING"] = "utf-8"
     clean["PYTHONUTF8"] = "1"
+    clean["PIP_REQUIRE_VIRTUALENV"] = "1"
+    clean["PIP_DISABLE_PIP_VERSION_CHECK"] = "1"
     return clean
 
 
@@ -475,7 +532,7 @@ _DEFAULT_DENYLIST = [
     r"(?i)\brestart-computer\b",
     r"(?i)\bgit\s+push\b",
     r"(?i)\bgit\s+reset\s+--hard\b",
-    r"(?i)\bpip\s+install\b",
+    r"(?i)\bpip3?\s+install\b",
     r"(?i)\buv\s+(pip\s+)?install\b",
     r"(?i)\bnpm\s+install\b",
     r"(?i)\bwinget\s+install\b",

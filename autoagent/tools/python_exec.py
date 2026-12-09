@@ -8,7 +8,13 @@ import sys
 import tempfile
 from pathlib import Path
 
-from autoagent.safety import build_scrubbed_env, kill_process_tree, register_task_pid, unregister_task_pid
+from autoagent.safety import (
+    build_scrubbed_env,
+    kill_process_tree,
+    register_task_pid,
+    unregister_task_pid,
+    workspace_venv_python,
+)
 from autoagent.schemas import ToolResult
 from autoagent.tools import ToolContext, tool
 
@@ -26,15 +32,28 @@ def python_exec(code: str, timeout: int | None = None, ctx: ToolContext | None =
     if check.decision == "require_approval":
         approved = ctx.request_approval("python_exec", code[:300], check.reason)
         if not approved:
+            status = ctx.last_approval_status or "denied"
+            timed_out = status == "timeout"
             return ToolResult(
                 tool_name="python_exec",
                 success=False,
-                error=f"Approval required and not granted ({check.reason}). Code was NOT executed.",
-                metadata={"approval_required": True, "approved": False},
+                error=(
+                    f"Approval timed out ({check.reason}). Code was NOT executed."
+                    if timed_out
+                    else f"Approval required and not granted ({check.reason}). Code was NOT executed."
+                ),
+                metadata={
+                    "approval_required": True,
+                    "approved": False,
+                    "approval_status": status,
+                    "approval_timed_out": timed_out,
+                },
             )
 
     effective_timeout = float(timeout) if timeout is not None else ctx.config.safety.python_timeout_seconds
     env = build_scrubbed_env(Path(sys.executable).resolve().parent, workspace_root=ctx.workspace_root)
+    ws_venv_py = workspace_venv_python(ctx.workspace_root)
+    py_exe = str(ws_venv_py) if ws_venv_py.exists() else sys.executable
 
     tmp_path: Path | None = None
     try:
@@ -48,7 +67,7 @@ def python_exec(code: str, timeout: int | None = None, ctx: ToolContext | None =
             tmp_path = Path(tf.name)
 
         popen = subprocess.Popen(
-            [sys.executable, str(tmp_path)],
+            [py_exe, str(tmp_path)],
             cwd=str(ctx.workspace_root.resolve()),
             env=env,
             stdout=subprocess.PIPE,

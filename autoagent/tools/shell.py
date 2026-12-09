@@ -9,7 +9,13 @@ import sys
 import time
 from pathlib import Path
 
-from autoagent.safety import build_scrubbed_env, kill_process_tree, register_task_pid, unregister_task_pid
+from autoagent.safety import (
+    build_scrubbed_env,
+    ensure_workspace_venv,
+    kill_process_tree,
+    register_task_pid,
+    unregister_task_pid,
+)
 from autoagent.schemas import ToolResult
 from autoagent.tools import ToolContext, tool
 
@@ -60,6 +66,35 @@ def _exec_subprocess(
 _LEADING_PYTEST_RE = re.compile(r"(?i)^\s*pytest(?:\.exe)?(?=\s|$)(.*)$")
 _PYTHON_M_PYTEST_RE = re.compile(r"(?i)^\s*(python3?(?:\.exe)?\s+-m\s+pytest)(?=\s|$)(.*)$")
 _UNIX_MKDIR_P_RE = re.compile(r"(?i)^\s*mkdir\s+-p\s+(.+)$")
+_PIP_INSTALL_SEGMENT_RE = re.compile(
+    r"(?i)^\s*(?:(?:python3?(?:\.exe)?\s+-m\s+pip)|pip3?(?:\.exe)?|uv\s+pip)\s+install(?:\s+(.*))?$"
+)
+_SHELL_OP_SPLIT_RE = re.compile(r"(\s*(?:&&|\|\||;)\s*)")
+
+
+def is_pip_install_command(command: str) -> bool:
+    """Return True if any command segment invokes pip/uv pip install."""
+    for part in _SHELL_OP_SPLIT_RE.split(command.strip()):
+        if _PIP_INSTALL_SEGMENT_RE.match(part.strip()):
+            return True
+    return False
+
+
+def rewrite_pip_install_for_workspace_venv(command: str, venv_python: Path) -> str:
+    """Rewrite pip install command segments to run strictly inside workspace/.venv."""
+    py_quoted = f'"{venv_python.resolve()}"'
+    parts = _SHELL_OP_SPLIT_RE.split(command.strip())
+    rewritten: list[str] = []
+    for part in parts:
+        m = _PIP_INSTALL_SEGMENT_RE.match(part.strip())
+        if m:
+            rest = (m.group(1) or "").strip()
+            # Strip flags that would try to install outside the workspace venv
+            rest = re.sub(r"(?i)(?:^|\s)(?:--user|--break-system-packages)(?=\s|$)", " ", rest).strip()
+            rewritten.append(f"{py_quoted} -m pip install {rest}".strip())
+        else:
+            rewritten.append(part)
+    return "".join(rewritten)
 
 
 def normalize_shell_command(command: str) -> str:
@@ -104,18 +139,65 @@ def run_shell(command: str, timeout: int | None = None, ctx: ToolContext | None 
         return ToolResult(tool_name="run_shell", success=False, error=f"Blocked: {check.reason}")
 
     if check.decision == "require_approval":
-        approved = ctx.request_approval("shell", command, check.reason)
-        if not approved:
+        if is_pip_install_command(command) and ctx.denied_pkg_install:
             return ToolResult(
                 tool_name="run_shell",
                 success=False,
-                error=f"Approval required and not granted ({check.reason}). Command was NOT executed.",
-                metadata={"approval_required": True, "approved": False},
+                error="Package installation was already denied in this task; refusing to retry pip install.",
+                metadata={
+                    "approval_required": True,
+                    "approved": False,
+                    "approval_status": "denied",
+                    "approval_timed_out": False,
+                    "repeat_denied": True,
+                },
+            )
+        approved = ctx.request_approval("shell", command, check.reason)
+        if not approved:
+            status = ctx.last_approval_status or "denied"
+            timed_out = status == "timeout"
+            err_msg = (
+                f"Approval timed out ({check.reason}). Command was NOT executed."
+                if timed_out
+                else f"Approval required and not granted ({check.reason}). Command was NOT executed."
+            )
+            return ToolResult(
+                tool_name="run_shell",
+                success=False,
+                error=err_msg,
+                metadata={
+                    "approval_required": True,
+                    "approved": False,
+                    "approval_status": status,
+                    "approval_timed_out": timed_out,
+                },
             )
 
     effective_timeout = float(timeout) if timeout is not None else ctx.config.safety.shell_timeout_seconds
-    env = build_scrubbed_env(Path(sys.executable).resolve().parent, workspace_root=ctx.workspace_root)
     exec_command = normalize_shell_command(command)
+
+    if is_pip_install_command(command):
+        try:
+            venv_python = ensure_workspace_venv(ctx.workspace_root)
+        except Exception as exc:
+            return ToolResult(
+                tool_name="run_shell",
+                success=False,
+                error=f"Failed to prepare isolated workspace venv for pip install: {exc}",
+            )
+        exec_command = rewrite_pip_install_for_workspace_venv(exec_command, venv_python)
+        # Allow a generous minimum timeout for creating/installing into workspace venv
+        effective_timeout = max(effective_timeout, 120.0)
+        if ctx.audit_logger is not None:
+            ctx.audit_logger.log(
+                {
+                    "event": "workspace_venv_pip_install",
+                    "venv": str(venv_python.parent.parent),
+                    "command": exec_command[:250],
+                }
+            )
+
+    env = build_scrubbed_env(Path(sys.executable).resolve().parent, workspace_root=ctx.workspace_root)
 
     proc: subprocess.CompletedProcess[str] | None = None
     for attempt in range(2):

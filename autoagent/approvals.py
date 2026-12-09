@@ -282,6 +282,10 @@ def build_approval_handler(
         if not task_queue.is_cancelled(task_id):
             task_queue.set_status(task_id, TaskStatus.RUNNING)
 
+        setattr(handle_approval, "last_status", decision.value)
+        setattr(handle_approval, "last_decided_by", decided_by)
         return decision == ApprovalStatus.APPROVED
 
+    setattr(handle_approval, "last_status", "")
+    setattr(handle_approval, "last_decided_by", "")
     return handle_approval

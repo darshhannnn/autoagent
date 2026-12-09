@@ -93,7 +93,7 @@ safety:
     - "(?i)\\brestart-computer\\b"
     - "(?i)\\bgit\\s+push\\b"
     - "(?i)\\bgit\\s+reset\\s+--hard\\b"
-    - "(?i)\\bpip\\s+install\\b"
+    - "(?i)\\bpip3?\\s+install\\b"
     - "(?i)\\buv\\s+(pip\\s+)?install\\b"
     - "(?i)\\bnpm\\s+install\\b"
     - "(?i)\\bwinget\\s+install\\b"

@@ -806,3 +806,106 @@ scheduler:
         if orphan_pid > 0 and is_pid_alive(orphan_pid):
             kill_process_tree(orphan_pid)
         server.shutdown()
+
+
+def test_daemon_approval_timeout_fails_pip_task_safely_without_blocking_queue(tmp_path: Path):
+    """In daemon mode, an unanswered pip install approval times out once, fails that task safely, and the queue moves on."""
+    from autoagent.agent import AutonomousAgent
+    from autoagent.schemas import ModelResponse, Plan, PlanStep, ToolCall, VerificationResult
+    from autoagent.tools import build_default_registry
+
+    cfg = AppConfig()
+    cfg.workspace.root = str(tmp_path / "ws")
+    cfg.workspace.data_dir = str(tmp_path / "data")
+    cfg.safety.approval_timeout_seconds = 0.4
+    cfg.approvals.mode = "queue"
+    cfg.budgets.max_replans = 2
+    cfg.ensure_dirs()
+
+    queue = TaskQueue(cfg.db_path)
+    t_pip = queue.add_task("Install rich via pip install rich and run rich_demo.py")
+    t_next = queue.add_task("Write hello.txt containing hello")
+
+    class QueueTestRouter:
+        audit_callback = None
+        client = None
+
+        def _emit_audit(self, ev):
+            if self.audit_callback:
+                self.audit_callback(ev)
+
+        def chat_structured(self, role, messages, schema, **kwargs):
+            text = "\n".join(str(m.get("content", "")) for m in messages)
+            if schema is Plan:
+                if "rich" in text.lower():
+                    return (
+                        Plan(
+                            goal="Install rich and run demo",
+                            success_criteria=["rich installed and demo ran"],
+                            steps=[PlanStep(id=1, description="Install rich")],
+                        ),
+                        ModelResponse(model="mock", content="{}", total_tokens=10),
+                    )
+                return (
+                    Plan(
+                        goal="Write hello.txt",
+                        success_criteria=["hello.txt exists"],
+                        steps=[PlanStep(id=1, description="Write hello.txt")],
+                    ),
+                    ModelResponse(model="mock", content="{}", total_tokens=10),
+                )
+            return (
+                VerificationResult(passed=True, summary="Verified"),
+                ModelResponse(model="mock", content="{}", total_tokens=10),
+            )
+
+        def chat(self, role, messages, tools=None, **kwargs):
+            text = "\n".join(str(m.get("content", "")) for m in messages)
+            has_tool = any(m.get("role") == "tool" for m in messages)
+            if "rich" in text.lower():
+                return ModelResponse(
+                    model="mock",
+                    content="",
+                    tool_calls=[ToolCall(id="p1", name="run_shell", arguments={"command": "pip install rich"})],
+                    total_tokens=10,
+                )
+            if not has_tool:
+                return ModelResponse(
+                    model="mock",
+                    content="",
+                    tool_calls=[
+                        ToolCall(id="w1", name="write_file", arguments={"path": "hello.txt", "content": "hello\n"})
+                    ],
+                    total_tokens=10,
+                )
+            return ModelResponse(model="mock", content="Wrote hello.txt.", total_tokens=10)
+
+    sched = Scheduler(
+        cfg,
+        queue,
+        agent_factory=lambda _task, approval_cb, on_ev: AutonomousAgent(
+            cfg,
+            router=QueueTestRouter(),
+            registry=build_default_registry(cfg, include_extended=False),
+            approval_callback=approval_cb,
+            on_event=on_ev,
+        ),
+    )
+
+    # Run both tasks sequentially via scheduler (simulating unattended daemon queue)
+    t0 = time.monotonic()
+    r1 = sched.run_once()
+    r2 = sched.run_once()
+    elapsed = time.monotonic() - t0
+
+    assert r1 is not None and r1.status == TaskStatus.FAILED
+    assert "timed out" in r1.error.lower()
+    assert elapsed < 5.0  # Timed out ONCE (~0.4s), never looped or stalled!
+    apprs = queue.list_approvals(task_id=t_pip.id)
+    assert len(apprs) == 1
+    assert apprs[0].status == ApprovalStatus.TIMEOUT
+
+    assert r2 is not None and r2.status == TaskStatus.DONE
+    assert (cfg.workspace_path / "hello.txt").read_text(encoding="utf-8").strip() == "hello"
+    assert queue.get_task(t_pip.id).status == TaskStatus.FAILED  # type: ignore[union-attr]
+    assert queue.get_task(t_next.id).status == TaskStatus.DONE  # type: ignore[union-attr]

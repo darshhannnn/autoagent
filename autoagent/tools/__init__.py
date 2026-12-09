@@ -35,9 +35,12 @@ class ToolContext:
     initial_checksum_manifest: dict[str, str] = field(default_factory=dict)
     last_approval_status: str = ""
     last_approval_decided_by: str = ""
+    denied_pkg_install: bool = False
 
     def request_approval(self, action_type: str, action_detail: str, reason: str) -> bool:
         """Request approval for a sensitive action. Fails safe (returns False) if no handler is configured."""
+        self.last_approval_status = ""
+        self.last_approval_decided_by = ""
         if self.audit_logger:
             self.audit_logger.log(
                 {
@@ -49,8 +52,14 @@ class ToolContext:
             )
         if self.approval_callback is None:
             approved = False
+            status = "denied"
+            decided_by = "no_handler"
         else:
             approved = bool(self.approval_callback(action_type, action_detail, reason))
+            status = str(getattr(self.approval_callback, "last_status", "") or ("approved" if approved else "denied"))
+            decided_by = str(getattr(self.approval_callback, "last_decided_by", "") or "")
+        self.last_approval_status = status
+        self.last_approval_decided_by = decided_by
         if self.audit_logger:
             self.audit_logger.log(
                 {
@@ -58,6 +67,8 @@ class ToolContext:
                     "action_type": action_type,
                     "action_detail": action_detail,
                     "approved": approved,
+                    "status": status,
+                    "decided_by": decided_by,
                 }
             )
         return approved

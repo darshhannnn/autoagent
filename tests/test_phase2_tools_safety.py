@@ -530,3 +530,76 @@ def test_write_file_unescape_only_when_zero_real_newlines(env):
     )
     assert r_fix.success
     assert "WARNING:" not in r_fix.output
+
+
+def test_pip_install_requires_approval_and_routes_to_workspace_venv(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """pip install must require approval, create workspace/.venv on first need, and never install globally."""
+    import subprocess
+    from autoagent.safety import build_scrubbed_env, workspace_venv_python
+    from autoagent.tools import shell as shell_mod
+
+    ws = tmp_path / "workspace"
+    ws.mkdir()
+    cfg = AppConfig()
+    cfg.workspace.root = str(ws)
+    cfg.workspace.data_dir = str(tmp_path / "data")
+    reg = build_default_registry(cfg, include_extended=False)
+
+    # 1. Denied approval -> must NOT create workspace/.venv and must NOT invoke pip
+    approval_calls: list[tuple[str, str, str]] = []
+
+    def deny_cb(atype: str, detail: str, reason: str) -> bool:
+        approval_calls.append((atype, detail, reason))
+        return False
+
+    ctx_deny = ToolContext(
+        config=cfg,
+        safety=SafetyPolicy(cfg, workspace_root=ws),
+        workspace_root=ws,
+        approval_callback=deny_cb,
+    )
+    r_denied = reg.execute("run_shell", {"command": "pip install rich"}, ctx_deny)
+    assert not r_denied.success
+    assert r_denied.metadata.get("approval_required") is True
+    assert r_denied.metadata.get("approved") is False
+    assert len(approval_calls) == 1
+    assert not (ws / ".venv").exists()
+
+    # 2. Approved -> creates workspace/.venv, rewrites command to workspace/.venv python -m pip install,
+    #    sets VIRTUAL_ENV=workspace/.venv and PIP_REQUIRE_VIRTUALENV=1, preserves APPDATA/USERPROFILE
+    captured: list[tuple[str, dict[str, str]]] = []
+    fake_venv_py = workspace_venv_python(ws)
+
+    def fake_ensure_venv(workspace_root: Path) -> Path:
+        fake_venv_py.parent.mkdir(parents=True, exist_ok=True)
+        fake_venv_py.write_text("", encoding="utf-8")
+        return fake_venv_py
+
+    def fake_exec(exec_command: str, *, cwd: str, env: dict[str, str], timeout: float, data_dir: Path, task_id: str):
+        captured.append((exec_command, env))
+        return subprocess.CompletedProcess(args=exec_command, returncode=0, stdout="Successfully installed rich", stderr="")
+
+    monkeypatch.setattr(shell_mod, "ensure_workspace_venv", fake_ensure_venv)
+    monkeypatch.setattr(shell_mod, "_exec_subprocess", fake_exec)
+    monkeypatch.setenv("USERPROFILE", "C:\\Users\\TestUser")
+    monkeypatch.setenv("APPDATA", "C:\\Users\\TestUser\\AppData\\Roaming")
+
+    ctx_ok = ToolContext(
+        config=cfg,
+        safety=SafetyPolicy(cfg, workspace_root=ws),
+        workspace_root=ws,
+        approval_callback=lambda *_: True,
+    )
+    r_ok = reg.execute("run_shell", {"command": "pip install --user rich"}, ctx_ok)
+    assert r_ok.success
+    assert len(captured) == 1
+    cmd_ran, env_used = captured[0]
+    assert str(fake_venv_py.resolve()) in cmd_ran
+    assert "-m pip install rich" in cmd_ran
+    assert "--user" not in cmd_ran
+    assert env_used.get("VIRTUAL_ENV") == str((ws / ".venv").resolve())
+    assert env_used.get("PIP_REQUIRE_VIRTUALENV") == "1"
+    assert env_used.get("USERPROFILE") == "C:\\Users\\TestUser"
+    assert env_used.get("APPDATA") == "C:\\Users\\TestUser\\AppData\\Roaming"
+    assert env_used["PATH"].startswith(str(fake_venv_py.parent.resolve()))
+    assert build_scrubbed_env(workspace_root=ws)["VIRTUAL_ENV"] == str((ws / ".venv").resolve())
