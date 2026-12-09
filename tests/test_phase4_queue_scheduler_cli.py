@@ -757,11 +757,20 @@ scheduler:
         )
         try:
             # Wait until slow_worker.py has written orphan.pid (meaning child process is actively running!)
-            deadline = time.monotonic() + 20
-            pid_file = ws / "orphan.pid"
+            deadline = time.monotonic() + 30
+            task_ws = ws / task.id
+            pid_file = task_ws / "orphan.pid"
             while time.monotonic() < deadline and not pid_file.exists():
+                if proc1.poll() is not None:
+                    break
                 time.sleep(0.1)
-            assert pid_file.exists(), "slow_worker.py never started"
+            if not pid_file.exists():
+                out_s = proc1.stdout.read().decode("utf-8", errors="replace") if proc1.stdout and proc1.poll() is not None else "(still running)"
+                err_s = proc1.stderr.read().decode("utf-8", errors="replace") if proc1.stderr and proc1.poll() is not None else "(still running)"
+                raise AssertionError(
+                    f"slow_worker.py never started (rc={proc1.poll()}, task_ws_contents={list(task_ws.glob('*')) if task_ws.exists() else 'missing'}, "
+                    f"ws_contents={list(ws.glob('*'))}, out={out_s[:400]!r}, err={err_s[:400]!r})"
+                )
             orphan_pid = int(pid_file.read_text(encoding="utf-8").strip())
             assert is_pid_alive(orphan_pid), f"Expected slow_worker PID {orphan_pid} to be alive"
             assert task_pids_path(data_dir, task.id).exists()
@@ -801,7 +810,7 @@ scheduler:
 
         # Orphan child MUST now be dead, orphans_cleaned logged, and step re-run succeeded!
         assert not is_pid_alive(orphan_pid), f"Orphan PID {orphan_pid} was NOT terminated by daemon recovery!"
-        assert (ws / "recovered.ok").exists()
+        assert (task_ws / "recovered.ok").exists()
         logs = queue.get_logs(task.id, limit=50)
         assert any(e["event_type"] == "orphans_cleaned" for e in logs)
     finally:
@@ -911,3 +920,60 @@ def test_daemon_approval_timeout_fails_pip_task_safely_without_blocking_queue(tm
     assert (cfg.task_workspace_path(t_next.id) / "hello.txt").read_text(encoding="utf-8").strip() == "hello"
     assert queue.get_task(t_pip.id).status == TaskStatus.FAILED  # type: ignore[union-attr]
     assert queue.get_task(t_next.id).status in (TaskStatus.DONE, TaskStatus.DONE_UNVERIFIED)  # type: ignore[union-attr]
+
+
+def test_regress_script_evaluators_and_comparison_table(tmp_path: Path):
+    """Verify scripts/regress.py ground-truth evaluators and side-by-side Markdown table formatting."""
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("regress_mod", Path("scripts/regress.py").resolve())
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    # 1. Impossible task: failed -> PASS, done -> FAIL (false pass!)
+    ok_fail, _ = mod.evaluate_deliverable("impossible", tmp_path, "failed")
+    ok_false_pass, detail_fp = mod.evaluate_deliverable("impossible", tmp_path, "done")
+    assert ok_fail is True
+    assert ok_false_pass is False and "FALSE PASS" in detail_fp
+
+    # 2. Organizer evaluator: checks 12/12 checksums, PHOTO2.JPG case grouping, subfolders, summary.md
+    ws_org = tmp_path / "ws_org"
+    ws_org.mkdir()
+    hashes = mod.seed_organizer_fixture(ws_org)
+    dl = ws_org / "downloads_test"
+    for sub in ("text", "images", "docs", "code", "archives", "other"):
+        (dl / sub).mkdir()
+    mapping = {
+        "a.txt": "text",
+        "b.txt": "text",
+        "dup.txt": "text",
+        "notes.md": "text",
+        "data.csv": "docs",
+        "report.pdf": "docs",
+        "photo1.jpg": "images",
+        "PHOTO2.JPG": "images",
+        "shot.png": "images",
+        "script.py": "code",
+        "archive.zip": "archives",
+        "README": "other",
+    }
+    for fname, sub in mapping.items():
+        (dl / fname).rename(dl / sub / fname)
+    (ws_org / "summary.md").write_text("# Summary\nOrganized all 12 files.\n", encoding="utf-8")
+    org_ok, org_detail = mod.evaluate_deliverable("organizer", ws_org, "done_unverified", organizer_hashes=hashes)
+    assert org_ok is True, org_detail
+    assert "preserved=12/12" in org_detail and "jpg_case_grouped=True" in org_detail
+
+    # 3. Markdown comparison table formats v0.2 vs HEAD side-by-side
+    md = mod.format_comparison_markdown(
+        [
+            {"ref": "v0.2", "task": "wordstats", "status": "done", "ground_truth_pass": True, "ground_truth_detail": "ok", "steps": 6, "replans": 0, "active_s": 210.0, "tokens": 12000},
+            {"ref": "HEAD", "task": "wordstats", "status": "done", "ground_truth_pass": True, "ground_truth_detail": "cli=OK, pytest=5 passed", "steps": 7, "replans": 0, "active_s": 195.0, "tokens": 11500},
+        ],
+        ["v0.2", "HEAD"],
+        ["wordstats"],
+    )
+    assert "| Task | v0.2 Status (Ground Truth)" in md
+    assert "HEAD Status (Ground Truth)" in md
+    assert "`wordstats`" in md

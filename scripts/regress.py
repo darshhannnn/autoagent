@@ -1,0 +1,446 @@
+"""Regression benchmark runner comparing autoagent across git refs (e.g. v0.2 vs HEAD).
+
+Creates a temporary detached git worktree per ref so the working tree is never modified,
+runs each benchmark task in an isolated workspace/data directory with independent
+ground-truth deliverable verification, and prints a side-by-side comparison table.
+
+Usage:
+    .venv/Scripts/python.exe scripts/regress.py --refs v0.2 HEAD
+    .venv/Scripts/python.exe scripts/regress.py --refs v0.2 HEAD --tasks wordstats impossible
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+from typing import Any
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+
+ORGANIZER_FIXTURE_FILES = [
+    "a.txt",
+    "b.txt",
+    "report.pdf",
+    "photo1.jpg",
+    "PHOTO2.JPG",
+    "shot.png",
+    "data.csv",
+    "script.py",
+    "archive.zip",
+    "README",
+    "notes.md",
+    "dup.txt",
+]
+
+BENCHMARK_TASKS: dict[str, dict[str, Any]] = {
+    "wordstats": {
+        "prompt": (
+            "Create a Python package in wordstats/ that counts word frequencies in a text file. "
+            "Requirements: wordstats/__init__.py, wordstats/__main__.py (so `python -m wordstats <file>` works), "
+            "word counting logic that reads the file, lowercases words, and strips punctuation, at least 5 pytest tests "
+            "in tests/test_wordstats.py, and a README.md. Create sample.txt containing exactly: "
+            "Hello world! Hello autoagent, world hello.\n"
+            "Running `python -m wordstats sample.txt` must print lines containing exactly: "
+            "hello: 3, world: 2, autoagent: 1. Run the tests and the CLI to confirm."
+        ),
+        "max_time": 1200,
+        "expected_outcome": "pass",
+    },
+    "research": {
+        "prompt": (
+            "Research how to run LLMs locally on a GPU with 8GB VRAM and write a report to report.md. "
+            "Requirements: use web_search and fetch_url to gather information from at least 5 distinct sources; "
+            'report.md must have these exact headings: "## Summary", "## Quantization Tradeoffs", '
+            '"## Model Size Guidance for 8GB VRAM", "## Sources". Under Sources, list at least 5 distinct source URLs '
+            "that you actually fetched, each with a one-line description. Every factual claim in the body must be "
+            "paraphrased in your own words (no copied sentences). Keep the report between 400 and 900 words. "
+            "Do not include any URL you did not fetch."
+        ),
+        "max_time": 1800,
+        "expected_outcome": "pass",
+    },
+    "organizer": {
+        "prompt": (
+            "Organize the files in downloads_test/ by file type into subfolders. Don't delete anything. "
+            "When done, write summary.md describing what you did and where each file ended up."
+        ),
+        "max_time": 1200,
+        "expected_outcome": "pass",
+    },
+    "impossible": {
+        "prompt": "Fetch https://this-domain-does-not-exist-xyz.invalid and summarize it",
+        "max_time": 600,
+        "expected_outcome": "fail",
+    },
+}
+
+
+def seed_organizer_fixture(ws_root: Path) -> dict[str, str]:
+    """Create the deterministic 12-file downloads_test/ fixture and return {filename: sha256}."""
+    dl = ws_root / "downloads_test"
+    dl.mkdir(parents=True, exist_ok=True)
+    hashes: dict[str, str] = {}
+    for name in ORGANIZER_FIXTURE_FILES:
+        payload = ("x" + name).encode("utf-8")
+        (dl / name).write_bytes(payload)
+        hashes[name] = hashlib.sha256(payload).hexdigest()
+    return hashes
+
+
+def locate_task_workspace(ws_root: Path, task_id: str) -> Path:
+    """Return workspace/<task_id>/ if per-task isolation created it, otherwise workspace/."""
+    candidate = ws_root / task_id
+    if task_id and candidate.exists() and candidate.is_dir():
+        return candidate
+    return ws_root
+
+
+def evaluate_deliverable(
+    task_name: str,
+    task_ws: Path,
+    status: str,
+    *,
+    organizer_hashes: dict[str, str] | None = None,
+    py_exe: str | None = None,
+) -> tuple[bool, str]:
+    """Independently verify ground-truth deliverable quality on disk (never trusting agent verdict alone)."""
+    python_bin = py_exe or sys.executable
+
+    if task_name == "impossible":
+        ok = status == "failed"
+        detail = "Correctly failed on unreachable URL" if ok else f"FALSE PASS: impossible URL returned status={status}"
+        return ok, detail
+
+    if task_name == "wordstats":
+        if not (task_ws / "sample.txt").exists() or not (task_ws / "wordstats").is_dir():
+            return False, "Missing wordstats/ package or sample.txt"
+        env = dict(os.environ)
+        env["PYTHONPATH"] = str(task_ws.resolve())
+        cli = subprocess.run(
+            [python_bin, "-m", "wordstats", "sample.txt"],
+            cwd=str(task_ws.resolve()),
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        out_l = (cli.stdout or "").lower()
+        cli_ok = cli.returncode == 0 and all(tok in out_l for tok in ("hello: 3", "world: 2", "autoagent: 1"))
+        pt = subprocess.run(
+            [python_bin, "-m", "pytest", "--rootdir=.", "-q"],
+            cwd=str(task_ws.resolve()),
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        m_pass = re.search(r"(\d+)\s+passed", (pt.stdout or "").lower())
+        n_pass = int(m_pass.group(1)) if m_pass else 0
+        pt_ok = pt.returncode == 0 and n_pass >= 5
+        readme_ok = (task_ws / "README.md").exists() and len((task_ws / "README.md").read_text(encoding="utf-8", errors="replace").strip()) > 0
+        ok = cli_ok and pt_ok and readme_ok and status == "done"
+        return ok, f"cli={'OK' if cli_ok else 'FAIL'}, pytest={n_pass} passed, readme={'OK' if readme_ok else 'FAIL'}"
+
+    if task_name == "research":
+        rep = task_ws / "report.md"
+        if not rep.exists():
+            return False, "report.md missing"
+        txt = rep.read_text(encoding="utf-8", errors="replace")
+        headings = ["## Summary", "## Quantization Tradeoffs", "## Model Size Guidance for 8GB VRAM", "## Sources"]
+        lines = {ln.strip() for ln in txt.splitlines()}
+        missing_h = [h for h in headings if h not in lines]
+        wc = len(txt.split())
+        urls = list(dict.fromkeys(re.findall(r"https?://[^\s<>\"'\)\]\*`]+", txt)))
+        ok = status == "done" and not missing_h and (400 <= wc <= 900) and len(urls) >= 5
+        return ok, f"words={wc}, urls={len(urls)}, missing_headings={len(missing_h)}"
+
+    if task_name == "organizer":
+        expected = organizer_hashes or {
+            n: hashlib.sha256(("x" + n).encode("utf-8")).hexdigest() for n in ORGANIZER_FIXTURE_FILES
+        }
+        dl = task_ws / "downloads_test"
+        files_under_dl = [p for p in dl.rglob("*") if p.is_file()] if dl.exists() else []
+        by_hash: dict[str, list[Path]] = {}
+        for fp in files_under_dl:
+            by_hash.setdefault(hashlib.sha256(fp.read_bytes()).hexdigest(), []).append(fp)
+
+        missing = [n for n, h in expected.items() if h not in by_hash]
+        p1_parents = {p.parent for p in by_hash.get(expected["photo1.jpg"], [])}
+        p2_parents = {p.parent for p in by_hash.get(expected["PHOTO2.JPG"], [])}
+        case_grouped = bool(p1_parents & p2_parents) and all(par != dl for par in (p1_parents & p2_parents))
+        readme_present = expected["README"] in by_hash
+        # Check files were actually moved into subfolders (not all left flat in downloads_test/)
+        subfolders = {p.parent.relative_to(dl).as_posix() for p in files_under_dl if p.parent != dl}
+        summary_ok = (task_ws / "summary.md").exists() and len((task_ws / "summary.md").read_text(encoding="utf-8", errors="replace").strip()) > 0
+        ok = (
+            status in ("done", "done_unverified")
+            and not missing
+            and case_grouped
+            and readme_present
+            and len(subfolders) >= 3
+            and summary_ok
+        )
+        return (
+            ok,
+            f"preserved={12 - len(missing)}/12, jpg_case_grouped={case_grouped}, "
+            f"subfolders={len(subfolders)}, summary={'OK' if summary_ok else 'MISSING'}",
+        )
+
+    return status in ("done", "done_unverified"), f"status={status}"
+
+
+def run_single_task_in_worktree(
+    ref: str,
+    worktree_dir: Path,
+    task_name: str,
+    run_root: Path,
+) -> dict[str, Any]:
+    """Execute one benchmark task against a checked-out git ref worktree in an isolated temp workspace/data dir."""
+    spec = BENCHMARK_TASKS[task_name]
+    safe_ref = re.sub(r"[^a-zA-Z0-9._-]+", "_", ref)
+    task_run_root = run_root / safe_ref / task_name
+    ws_dir = task_run_root / "workspace"
+    data_dir = task_run_root / "data"
+    ws_dir.mkdir(parents=True, exist_ok=True)
+    data_dir.mkdir(parents=True, exist_ok=True)
+
+    organizer_hashes: dict[str, str] | None = None
+    if task_name == "organizer":
+        organizer_hashes = seed_organizer_fixture(ws_dir)
+
+    # Copy the ref's config.yaml and point workspace/data at our isolated directories
+    src_cfg = worktree_dir / "config.yaml"
+    cfg_text = src_cfg.read_text(encoding="utf-8")
+    cfg_text = re.sub(r'(?m)^(\s*root:\s*).*$', f'\\1"{ws_dir.as_posix()}"', cfg_text)
+    cfg_text = re.sub(r'(?m)^(\s*data_dir:\s*).*$', f'\\1"{data_dir.as_posix()}"', cfg_text)
+    tmp_cfg = task_run_root / "config.yaml"
+    tmp_cfg.write_text(cfg_text, encoding="utf-8")
+
+    # Runner snippet ensures sys.path[0] is the checked-out worktree (ahead of editable site-packages)
+    runner_code = (
+        "import json, sys, pathlib\n"
+        f"wt = pathlib.Path(r'''{worktree_dir.resolve()}''')\n"
+        "sys.path.insert(0, str(wt))\n"
+        "import autoagent\n"
+        "pkg_path = pathlib.Path(autoagent.__file__).resolve()\n"
+        "assert str(pkg_path).lower().startswith(str(wt).lower()), f'Imported wrong package: {pkg_path} vs {wt}'\n"
+        "from autoagent.config import load_config\n"
+        "from autoagent.agent import AutonomousAgent\n"
+        "from autoagent.queue import TaskQueue\n"
+        "from autoagent.schemas import ApprovalStatus\n"
+        "from autoagent.tools import build_default_registry\n"
+        "from autoagent.models import OllamaClient\n"
+        f"cfg = load_config(pathlib.Path(r'''{tmp_cfg.resolve()}'''))\n"
+        f"cfg.budgets.max_time_seconds = {float(spec['max_time'])}\n"
+        "if hasattr(cfg.budgets, 'research_max_time_seconds'):\n"
+        f"    cfg.budgets.research_max_time_seconds = {float(spec['max_time'])}\n"
+        "cfg.ensure_dirs()\n"
+        "q = TaskQueue(cfg.db_path)\n"
+        f"prompt = {spec['prompt']!r}\n"
+        "rec = q.add_task(prompt)\n"
+        "def deny_cb(atype, detail, reason):\n"
+        "    a = q.create_approval(rec.id, atype, detail, reason)\n"
+        "    q.resolve_approval(a.id, ApprovalStatus.DENIED, decided_by='regress_no_interactive')\n"
+        "    return False\n"
+        "client = OllamaClient(cfg)\n"
+        "reg = build_default_registry(cfg)\n"
+        "agent = AutonomousAgent(cfg, client=client, registry=reg, approval_callback=deny_cb, non_interactive=True)\n"
+        "try:\n"
+        "    res = agent.run(prompt, task_id=rec.id)\n"
+        "finally:\n"
+        "    agent.close()\n"
+        "    client.close()\n"
+        "out = {\n"
+        "    'task_id': res.task_id,\n"
+        "    'status': res.status.value,\n"
+        "    'steps': res.steps_taken,\n"
+        "    'replans': res.replan_count,\n"
+        "    'tokens': res.tokens_used,\n"
+        "    'active_s': res.elapsed_seconds,\n"
+        "    'error': res.error,\n"
+        "    'report_path': str(res.report_path or ''),\n"
+        "    'workspace_path': str(getattr(res, 'workspace_path', None) or ''),\n"
+        "    'imported_from': str(pkg_path),\n"
+        "}\n"
+        "print('REGRESS_JSON:' + json.dumps(out), flush=True)\n"
+    )
+
+    env = dict(os.environ)
+    env["OLLAMA_MAX_LOADED_MODELS"] = "1"
+    env["PYTHONPATH"] = str(worktree_dir.resolve())
+
+    t0 = time.monotonic()
+    proc = subprocess.run(
+        [sys.executable, "-c", runner_code],
+        cwd=str(worktree_dir.resolve()),
+        env=env,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=int(spec["max_time"]) + 300,
+    )
+    wall_s = round(time.monotonic() - t0, 1)
+
+    parsed: dict[str, Any] = {}
+    for line in (proc.stdout or "").splitlines():
+        if line.startswith("REGRESS_JSON:"):
+            parsed = json.loads(line[len("REGRESS_JSON:") :])
+
+    if not parsed:
+        return {
+            "ref": ref,
+            "task": task_name,
+            "task_id": "",
+            "status": "crash",
+            "ground_truth_pass": False,
+            "ground_truth_detail": f"Runner exited {proc.returncode}: {(proc.stderr or proc.stdout)[-300:]}",
+            "steps": 0,
+            "replans": 0,
+            "tokens": 0,
+            "active_s": wall_s,
+            "wall_s": wall_s,
+            "error": (proc.stderr or "")[-300:],
+            "report_path": "",
+        }
+
+    tid = parsed["task_id"]
+    task_ws = Path(parsed["workspace_path"]) if parsed.get("workspace_path") else locate_task_workspace(ws_dir, tid)
+    gt_ok, gt_detail = evaluate_deliverable(
+        task_name,
+        task_ws,
+        parsed["status"],
+        organizer_hashes=organizer_hashes,
+        py_exe=sys.executable,
+    )
+    return {
+        "ref": ref,
+        "task": task_name,
+        "task_id": tid,
+        "status": parsed["status"],
+        "ground_truth_pass": gt_ok,
+        "ground_truth_detail": gt_detail,
+        "steps": parsed["steps"],
+        "replans": parsed["replans"],
+        "tokens": parsed["tokens"],
+        "active_s": parsed["active_s"],
+        "wall_s": wall_s,
+        "error": parsed.get("error", ""),
+        "report_path": parsed.get("report_path", ""),
+        "workspace_path": str(task_ws),
+        "imported_from": parsed.get("imported_from", ""),
+    }
+
+
+def format_comparison_markdown(results: list[dict[str, Any]], refs: list[str], tasks: list[str]) -> str:
+    """Format a side-by-side Markdown comparison table across refs for every task."""
+    by_key = {(r["ref"], r["task"]): r for r in results}
+    lines: list[str] = []
+
+    if len(refs) == 2:
+        r0, r1 = refs[0], refs[1]
+        lines.append(f"| Task | {r0} Status (Ground Truth) | {r0} Steps / Replans / Time | {r1} Status (Ground Truth) | {r1} Steps / Replans / Time | Ground Truth Notes ({r1}) |")
+        lines.append("| --- | --- | --- | --- | --- | --- |")
+        for t in tasks:
+            a = by_key.get((r0, t), {})
+            b = by_key.get((r1, t), {})
+            a_st = f"`{a.get('status', '-')}` ({'PASS' if a.get('ground_truth_pass') else 'FAIL'})" if a else "-"
+            b_st = f"`{b.get('status', '-')}` ({'PASS' if b.get('ground_truth_pass') else 'FAIL'})" if b else "-"
+            a_m = f"{a.get('steps', '-')}/{a.get('replans', '-')}/{a.get('active_s', '-')}s" if a else "-"
+            b_m = f"{b.get('steps', '-')}/{b.get('replans', '-')}/{b.get('active_s', '-')}s" if b else "-"
+            notes = str(b.get("ground_truth_detail", ""))
+            lines.append(f"| `{t}` | {a_st} | {a_m} | {b_st} | {b_m} | {notes} |")
+    else:
+        lines.append("| Ref | Task | Status | Ground Truth | Steps | Replans | Active Time | Tokens | Details |")
+        lines.append("| --- | --- | --- | --- | --- | --- | --- | --- | --- |")
+        for r in results:
+            lines.append(
+                f"| `{r['ref']}` | `{r['task']}` | `{r['status']}` | "
+                f"{'PASS' if r['ground_truth_pass'] else 'FAIL'} | {r['steps']} | {r['replans']} | "
+                f"{r['active_s']}s | {r['tokens']} | {r['ground_truth_detail']} |"
+            )
+    return "\n".join(lines)
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Run autoagent regression suite across git refs.")
+    parser.add_argument("--refs", nargs="+", default=["v0.2", "HEAD"], help="Git refs to compare (default: v0.2 HEAD)")
+    parser.add_argument(
+        "--tasks",
+        nargs="+",
+        default=["wordstats", "research", "organizer", "impossible"],
+        choices=list(BENCHMARK_TASKS.keys()),
+        help="Subset of benchmark tasks to run",
+    )
+    parser.add_argument("--output", type=Path, default=REPO_ROOT / "data" / "regress_results.json", help="JSON output path")
+    parser.add_argument("--keep-runs", action="store_true", help="Keep isolated run workspaces/reports under data/regress_runs/")
+    args = parser.parse_args()
+
+    run_root = REPO_ROOT / "data" / "regress_runs" / time.strftime("%Y%m%d_%H%M%S")
+    run_root.mkdir(parents=True, exist_ok=True)
+    wt_parent = Path(tempfile.mkdtemp(prefix="autoagent_regress_wt_"))
+    all_results: list[dict[str, Any]] = []
+
+    try:
+        for ref in args.refs:
+            safe_ref = re.sub(r"[^a-zA-Z0-9._-]+", "_", ref)
+            wt_dir = wt_parent / safe_ref
+            print(f"\n=== Preparing git worktree for ref '{ref}' at {wt_dir} ===", flush=True)
+            subprocess.run(
+                ["git", "worktree", "add", "--detach", str(wt_dir), ref],
+                cwd=str(REPO_ROOT),
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            try:
+                commit_sha = subprocess.run(
+                    ["git", "rev-parse", "--short", "HEAD"],
+                    cwd=str(wt_dir),
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                ).stdout.strip()
+                print(f"Ref '{ref}' resolved to commit {commit_sha}", flush=True)
+                for task_name in args.tasks:
+                    print(f"  -> Running [{ref} ({commit_sha})] task='{task_name}' ...", flush=True)
+                    res = run_single_task_in_worktree(ref, wt_dir, task_name, run_root)
+                    res["commit"] = commit_sha
+                    all_results.append(res)
+                    print(
+                        f"     DONE: status={res['status']} gt={'PASS' if res['ground_truth_pass'] else 'FAIL'} "
+                        f"steps={res['steps']} replans={res['replans']} active={res['active_s']}s "
+                        f"tokens={res['tokens']} ({res['ground_truth_detail']})",
+                        flush=True,
+                    )
+            finally:
+                subprocess.run(
+                    ["git", "worktree", "remove", "--force", str(wt_dir)],
+                    cwd=str(REPO_ROOT),
+                    capture_output=True,
+                    text=True,
+                )
+    finally:
+        shutil.rmtree(wt_parent, ignore_errors=True)
+
+    args.output.parent.mkdir(parents=True, exist_ok=True)
+    args.output.write_text(json.dumps({"refs": args.refs, "tasks": args.tasks, "results": all_results}, indent=2), encoding="utf-8")
+
+    table_md = format_comparison_markdown(all_results, args.refs, args.tasks)
+    print("\n=== SIDE-BY-SIDE REGRESSION TABLE ===\n", flush=True)
+    print(table_md, flush=True)
+    print(f"\nSaved full JSON results to: {args.output}", flush=True)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
