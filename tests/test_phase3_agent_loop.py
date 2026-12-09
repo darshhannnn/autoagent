@@ -2211,3 +2211,48 @@ def test_immutable_goal_clamps_replan_drift_and_blocks_impossible_url_false_pass
     dummy_plan = Plan(goal="Original goal", success_criteria=["Done"], steps=[PlanStep(id=1, description="Do it")])
     v.verify(impossible_prompt, dummy_plan, [], tmp_path, [])
     assert any(impossible_prompt in p for p in critic_prompts)
+
+
+def test_planner_validates_checks_against_safety_policy_and_drops_remaining_unsafe(tmp_path: Path):
+    """Planner rejects checks failing SafetyPolicy at plan time, retries once, and drops still-unsafe checks."""
+    from autoagent.planner import Planner, validate_runnable_checks
+    from autoagent.safety import SafetyPolicy
+
+    cfg = make_config(tmp_path)
+    safety = SafetyPolicy(cfg, workspace_root=cfg.workspace_path)
+
+    unsafe_plan = Plan(
+        goal="Run rich_demo.py",
+        success_criteria=["rich is installed", "rich_demo.py runs"],
+        steps=[PlanStep(id=1, description="Create and run rich_demo.py")],
+        runnable_checks=[
+            RunnableCheck(criterion="rich is installed", command='python -c "import rich"', expected_output_contains=[]),
+            RunnableCheck(criterion="rich is installed", command="pip show rich", expected_output_contains=["rich"]),
+            RunnableCheck(criterion="rich_demo.py runs", command="python rich_demo.py", expected_output_contains=["passed"]),
+        ],
+    )
+    issues = validate_runnable_checks(unsafe_plan, "Run rich_demo.py", safety=safety)
+    assert any("python -c" in i and "SafetyPolicy" in i for i in issues)
+    assert any("pip show rich" in i and "SafetyPolicy" in i for i in issues)
+
+    # Simulate planner retry that STILL keeps `python -c "import rich"` alongside safe `python rich_demo.py`
+    audit_events: list[dict[str, Any]] = []
+    retry_plan = Plan(
+        goal="Run rich_demo.py",
+        success_criteria=["rich is installed", "rich_demo.py runs"],
+        steps=[PlanStep(id=1, description="Create and run rich_demo.py")],
+        runnable_checks=[
+            RunnableCheck(criterion="rich is installed", command='python -c "import rich"', expected_output_contains=[]),
+            RunnableCheck(criterion="rich_demo.py runs", command="python rich_demo.py", expected_output_contains=[]),
+        ],
+    )
+    router = ScriptedRouter(cfg, {"planner": [unsafe_plan, retry_plan]})
+    router.audit_callback = audit_events.append
+    planner = Planner(router, tool_names=["run_shell", "write_file"], safety=safety)
+    final_plan, _ = planner.create_plan("Create and run rich_demo.py")
+
+    cmds = [c.command for c in final_plan.runnable_checks]
+    assert 'python -c "import rich"' not in cmds
+    assert "python rich_demo.py" in cmds
+    assert any(e.get("event") == "planner_checks_rejected" for e in audit_events)
+    assert any(e.get("event") == "planner_unsafe_checks_dropped" for e in audit_events)

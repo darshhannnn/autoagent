@@ -357,7 +357,7 @@ class AutonomousAgent:
                 )
         ctx.initial_checksum_manifest = initial_manifest
 
-        planner = Planner(self.router, tool_names=self.registry.names())
+        planner = Planner(self.router, tool_names=self.registry.names(), safety=safety)
         executor = Executor(self.router, self.registry, context_manager=context_mgr)
         verifier = Verifier(self.router)
         regression_guard = WorkspaceRegressionGuard(task_workspace, task_dir / "_best_snapshot")

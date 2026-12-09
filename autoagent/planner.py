@@ -73,7 +73,7 @@ _CLI_TASK_RE = re.compile(r"(?i)\b(cli|entry\s*point|command[- ]line)\b")
 _README_TASK_RE = re.compile(r"(?i)\breadme(?:\.md)?\b")
 _MIN_TESTS_TASK_RE = re.compile(r"(?i)(?:pytest|tests?).*?at\s+least\s+(\d+)|at\s+least\s+(\d+)\s+(?:test|case)")
 _PYTEST_FILE_ARG_RE = re.compile(r"(?i)\bpytest\b[^\n]*?\b([a-zA-Z0-9_./\\-]+\.py)\b")
-_README_FILE_CHECK_RE = re.compile(r"(?i)^(?:type|dir)\s+.*(?:readme|report|notes)(?:\.md)?\b")
+_README_FILE_CHECK_RE = re.compile(r"(?i)^(?:type|dir)\s+.*(?:readme|report|notes|summary)(?:\.md)?\b")
 _FILENAME_AS_CONTENT_RE = re.compile(r"(?i)^(?:readme(?:\.md)?|[a-z0-9_.-]+\.(?:md|txt|py|json|yaml))$")
 _STRUCTURAL_EXPECTED_RE = re.compile(
     r"(?i)^(\d+\s+passed|passed|collected|ok|usage:|#|wordstats)$"
@@ -152,8 +152,8 @@ def is_expected_value_grounded(expected_sub: str, task_prompt: str) -> bool:
     return False
 
 
-def validate_runnable_checks(plan: Plan, task_prompt: str = "") -> list[str]:
-    """Validate planned runnable_checks for Windows compatibility, grounded expectations, and fixed filenames."""
+def validate_runnable_checks(plan: Plan, task_prompt: str = "", *, safety: Any | None = None) -> list[str]:
+    """Validate planned runnable_checks for Windows compatibility, SafetyPolicy compliance, grounded expectations, and fixed filenames."""
     issues: list[str] = []
     has_deliverable_run_check = False
     has_readme_check = False
@@ -175,6 +175,15 @@ def validate_runnable_checks(plan: Plan, task_prompt: str = "") -> list[str]:
                 "Use Windows-compatible commands like `python ...`, `pytest ...`, or `type ...`."
             )
             continue
+        if safety is not None:
+            safety_res = safety.check_shell_command(cmd)
+            if safety_res.decision != "allow":
+                issues.append(
+                    f"Check #{idx} (`{cmd}`) is rejected by SafetyPolicy (decision={safety_res.decision}: {safety_res.reason}). "
+                    "Every runnable_check must be a safe, allowlisted Windows command that runs without approval "
+                    "(never `python -c`, `pip`, `move`, `rm`, or outside-workspace paths)."
+                )
+                continue
         first_tok = cmd.split()[0].strip("\"'").lower()
         if first_tok.endswith(".exe"):
             first_tok = first_tok[:-4]
@@ -358,12 +367,30 @@ def apply_coder_tool_hints(plan: Plan, available_tools: list[str]) -> Plan:
     return plan
 
 
+def drop_unsafe_runnable_checks(plan: Plan, safety: Any | None) -> tuple[Plan, list[str]]:
+    """Deterministically drop any runnable_check that still fails SafetyPolicy (decision != 'allow') after retry."""
+    if safety is None or not plan.runnable_checks:
+        return plan, []
+    kept = []
+    dropped: list[str] = []
+    for chk in plan.runnable_checks:
+        cmd = chk.command.strip()
+        res = safety.check_shell_command(cmd)
+        if res.decision == "allow":
+            kept.append(chk)
+        else:
+            dropped.append(f"{cmd} ({res.decision}: {res.reason})")
+    plan.runnable_checks = kept
+    return plan, dropped
+
+
 class Planner:
     """Generates and revises structured Plans via the 'planner' model role."""
 
-    def __init__(self, router: ModelRouter, tool_names: list[str] | None = None):
+    def __init__(self, router: ModelRouter, tool_names: list[str] | None = None, safety: Any | None = None):
         self.router = router
         self.tool_names = tool_names or []
+        self.safety = safety
 
     def _log_planner_latency(self, mode: str, model: str, latency_ms: float, tokens: int, plan: Plan) -> None:
         self.router._emit_audit(
@@ -390,7 +417,7 @@ class Planner:
         total_tokens = resp.total_tokens
         self._log_planner_latency(mode, resp.model, resp.latency_ms, resp.total_tokens, plan)
 
-        issues = validate_runnable_checks(plan, task_prompt)
+        issues = validate_runnable_checks(plan, task_prompt, safety=self.safety)
         if issues:
             self.router._emit_audit(
                 {
@@ -413,6 +440,15 @@ class Planner:
             plan, resp2 = self.router.chat_structured("planner", retry_messages, Plan, temperature=temperature)
             total_tokens += resp2.total_tokens
             self._log_planner_latency(f"{mode}_retry", resp2.model, resp2.latency_ms, resp2.total_tokens, plan)
+        plan, dropped_unsafe = drop_unsafe_runnable_checks(plan, self.safety)
+        if dropped_unsafe:
+            self.router._emit_audit(
+                {
+                    "event": "planner_unsafe_checks_dropped",
+                    "mode": mode,
+                    "dropped": dropped_unsafe,
+                }
+            )
         plan = apply_coder_tool_hints(plan, self.tool_names)
         plan = drop_duplicate_report_checks(plan, task_prompt)
         return plan, total_tokens
