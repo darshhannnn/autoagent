@@ -2319,3 +2319,96 @@ def test_done_vs_done_unverified_vs_failed_outcomes(tmp_path: Path):
         registry=build_default_registry(cfg, include_extended=False),
     ).run("Run bad.py", task_id="t_fail_strict")
     assert r_fail.status == TaskStatus.FAILED
+
+
+def test_per_task_type_time_budget_and_actionable_no_verbatim_copy_message(tmp_path: Path):
+    """Research tasks get research_max_time_seconds (1800s) and no-verbatim-copy gives concrete edit_file rewrite guidance."""
+    import json
+    from autoagent.verifier import run_report_provenance_and_structure_checks
+
+    cfg = make_config(tmp_path, isolate_per_task=True)
+    cfg.budgets.max_time_seconds = 900.0
+    cfg.budgets.research_max_time_seconds = 1800.0
+
+    # 1. Research prompt gets 1800s budget in task_finished audit log; code prompt gets 900s
+    plan_res = Plan(goal="Research topic", success_criteria=["Done"], steps=[PlanStep(id=1, description="Finish")])
+    r_res = AutonomousAgent(
+        cfg,
+        router=ScriptedRouter(
+            cfg,
+            {
+                "planner": [plan_res],
+                "executor": [
+                    ModelResponse(model="m", tool_calls=[ToolCall(id="1", name="write_file", arguments={"path": "a.txt", "content": "ok"})], total_tokens=5),
+                    ModelResponse(model="m", content="Done.", total_tokens=5),
+                ],
+                "critic": [VerificationResult(passed=True, summary="ok")],
+            },
+        ),
+        registry=build_default_registry(cfg, include_extended=False),
+    ).run("Research local GPUs with web_search and write notes", task_id="t_res_budget")
+    ev_res = [json.loads(l) for l in (r_res.report_path.parent / "audit.jsonl").read_text(encoding="utf-8").splitlines() if l.strip()]  # type: ignore[union-attr]
+    fin_res = [e for e in ev_res if e.get("event") == "task_finished"][-1]
+    assert fin_res["task_type"] == "research"
+    assert fin_res["max_time_seconds"] == 1800.0
+
+    r_def = AutonomousAgent(
+        cfg,
+        router=ScriptedRouter(
+            cfg,
+            {
+                "planner": [plan_res],
+                "executor": [
+                    ModelResponse(model="m", tool_calls=[ToolCall(id="1", name="write_file", arguments={"path": "a.txt", "content": "ok"})], total_tokens=5),
+                    ModelResponse(model="m", content="Done.", total_tokens=5),
+                ],
+                "critic": [VerificationResult(passed=True, summary="ok")],
+            },
+        ),
+        registry=build_default_registry(cfg, include_extended=False),
+    ).run("Write a small python script", task_id="t_def_budget")
+    ev_def = [json.loads(l) for l in (r_def.report_path.parent / "audit.jsonl").read_text(encoding="utf-8").splitlines() if l.strip()]  # type: ignore[union-attr]
+    fin_def = [e for e in ev_def if e.get("event") == "task_finished"][-1]
+    assert fin_def["task_type"] == "default"
+    assert fin_def["max_time_seconds"] == 900.0
+
+    # 2. Actionable no-verbatim-copy failure message includes exact sentence, URL, and edit_file fix hint
+    ws = tmp_path / "ws_verb"
+    ws.mkdir()
+    page_file = tmp_path / "fetched_1.txt"
+    src_sent = "Quantizing a seven billion parameter model to four bit precision cuts memory usage dramatically across consumer cards."
+    page_file.write_text(src_sent, encoding="utf-8")
+    audit = tmp_path / "audit_verb.jsonl"
+    audit.write_text(
+        json.dumps(
+            {
+                "event": "tool_call",
+                "tool": "fetch_url",
+                "success": True,
+                "requested_url": "https://example.com/vram",
+                "final_url": "https://example.com/vram",
+                "fetched_text_path": str(page_file),
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    near_copy = "Quantizing a seven billion parameter model to four bit precision cuts memory usage greatly across consumer cards [S1]."
+    (ws / "report.md").write_text(
+        f"## Summary\n{near_copy}\n\n## Sources\n- [S1] https://example.com/vram — Guide\n",
+        encoding="utf-8",
+    )
+    chks = {
+        c.command: c
+        for c in run_report_provenance_and_structure_checks(
+            ws,
+            'Research VRAM using web_search and fetch_url and write report.md with "## Summary" and "## Sources".',
+            audit,
+        )
+    }
+    nv = chks["report-check:no-verbatim-copy:report.md"]
+    assert nv.passed is False
+    assert "Offending sentence" in nv.failure_reason
+    assert "https://example.com/vram" in nv.failure_reason
+    assert "edit_file" in nv.failure_reason
+    assert "cuts memory usage greatly" in nv.failure_reason

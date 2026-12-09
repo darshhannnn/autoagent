@@ -312,9 +312,14 @@ class AutonomousAgent:
             if task_type == "research"
             else self.config.budgets.max_tokens
         )
+        effective_max_time = (
+            max(self.config.budgets.max_time_seconds, self.config.budgets.research_max_time_seconds)
+            if task_type == "research"
+            else self.config.budgets.max_time_seconds
+        )
         budget = BudgetTracker(
             max_steps=self.config.budgets.max_steps,
-            max_time_seconds=self.config.budgets.max_time_seconds,
+            max_time_seconds=effective_max_time,
             max_tokens=effective_max_tokens,
             max_replans=self.config.budgets.max_replans,
             initial_steps=int(cp.get("steps_taken", 0)),
@@ -736,6 +741,7 @@ class AutonomousAgent:
                     "tokens_used": budget.tokens_used,
                     "cumulative_tokens_used": budget.cumulative_tokens_used,
                     "max_tokens": budget.max_tokens,
+                    "max_time_seconds": budget.max_time_seconds,
                     "elapsed_seconds": round(budget.elapsed_seconds, 2),
                     "wall_elapsed_seconds": round(budget.wall_elapsed_seconds, 2),
                     "ignored_gap_seconds": round(budget.ignored_gap_seconds, 2),

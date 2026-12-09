@@ -95,6 +95,7 @@ def cmd_run(
         cfg.budgets.max_steps = max_steps
     if max_time is not None:
         cfg.budgets.max_time_seconds = max_time
+        cfg.budgets.research_max_time_seconds = max_time
     if no_coder:
         cfg.tools.enable_delegate_to_coder = False
     if shared_workspace:

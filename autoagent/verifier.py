@@ -247,16 +247,16 @@ def _find_verbatim_overlap(
                     ratio = difflib.SequenceMatcher(None, rep_norm, page_norm).ratio()
                     if ratio > similarity_threshold:
                         return (
-                            f"near-verbatim sentence (similarity={ratio:.2f} > {similarity_threshold}): {rep_orig[:140]!r}",
+                            f"Offending sentence (similarity={ratio:.2f} > {similarity_threshold:.2f}): {rep_orig[:220]!r}",
                             src_url,
                         )
                 # 2b. 5-gram overlap against fetched sentence (excluding prompt boilerplate)
                 if rep_grams and page_grams:
                     shared = rep_grams & page_grams
                     if len(shared) >= 3 or (len(rep_grams) >= 4 and (len(shared) / len(rep_grams)) >= 0.40):
-                        sample_gram = " ".join(next(iter(shared)))
+                        sample_grams = [" ".join(g) for g in sorted(shared)[:2]]
                         return (
-                            f"high {ngram_size}-gram overlap ({len(shared)}/{len(rep_grams)} 5-grams, e.g. {sample_gram!r}): {rep_orig[:120]!r}",
+                            f"Offending sentence ({len(shared)}/{len(rep_grams)} shared {ngram_size}-grams, matched {sample_grams!r}): {rep_orig[:220]!r}",
                             src_url,
                         )
     return None
@@ -773,7 +773,11 @@ def run_report_provenance_and_structure_checks(
                 failure_reason=(
                     ""
                     if overlap is None
-                    else f"Near-verbatim copy from {overlap[1]} — paraphrase in completely fresh words: {overlap[0]}"
+                    else (
+                        f"Near-verbatim copy from {overlap[1]} — {overlap[0]}. "
+                        f"Fix: use edit_file on {rel_report} to rewrite ONLY that sentence using fresh wording "
+                        "and a different sentence structure while keeping its factual meaning and [S#] tag."
+                    )
                 ),
             )
         )
