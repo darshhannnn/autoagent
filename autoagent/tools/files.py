@@ -435,6 +435,152 @@ def move_file(
 
 
 @tool
+def move_files(
+    moves: list[dict[str, str]] | None = None,
+    glob_pattern: str | None = None,
+    dest_dir: str | None = None,
+    overwrite: bool = False,
+    ctx: ToolContext | None = None,
+) -> ToolResult:
+    """Batch-move multiple files inside the workspace in one call (use instead of repeated move_file when >3 files).
+
+    Provide EITHER `moves` (a list of `{"src": "...", "dst": "..."}` objects) OR `glob_pattern` + `dest_dir`.
+    All paths are strictly checked inside the workspace and existing files are never silently overwritten.
+
+    Args:
+        moves: Optional list of `{"src": "<relative path>", "dst": "<relative file or dir>"}` move specs.
+        glob_pattern: Optional workspace-relative glob (e.g. `downloads_test/*.jpg`) to match files to move.
+        dest_dir: Destination directory inside workspace when using `glob_pattern`.
+        overwrite: If False (default), refuse to overwrite any existing destination file.
+    """
+    assert ctx is not None
+    ws_root = ctx.workspace_root.resolve()
+    raw_pairs: list[tuple[str, str]] = []
+
+    if moves:
+        for idx, item in enumerate(moves, start=1):
+            if isinstance(item, dict):
+                s = str(item.get("src") or item.get("source") or "").strip()
+                d = str(item.get("dst") or item.get("dest") or item.get("destination") or "").strip()
+            elif isinstance(item, (list, tuple)) and len(item) == 2:
+                s, d = str(item[0]).strip(), str(item[1]).strip()
+            else:
+                return ToolResult(
+                    tool_name="move_files",
+                    success=False,
+                    error=f"Invalid move entry #{idx}: expected {{\"src\": ..., \"dst\": ...}}, got {item!r}",
+                )
+            if not s or not d:
+                return ToolResult(
+                    tool_name="move_files",
+                    success=False,
+                    error=f"Move entry #{idx} is missing 'src' or 'dst': {item!r}",
+                )
+            raw_pairs.append((s, d))
+
+    if glob_pattern:
+        if not dest_dir or not dest_dir.strip():
+            return ToolResult(
+                tool_name="move_files",
+                success=False,
+                error="'dest_dir' is required when using 'glob_pattern'.",
+            )
+        pat_clean = glob_pattern.strip().replace("\\", "/")
+        if pat_clean.startswith("/") or ".." in Path(pat_clean).parts or re.match(r"^[A-Za-z]:", pat_clean):
+            return ToolResult(
+                tool_name="move_files",
+                success=False,
+                error=f"Path traversal blocked in glob_pattern: {glob_pattern!r}",
+            )
+        if pat_clean.lower().startswith("workspace/"):
+            pat_clean = pat_clean[len("workspace/") :]
+        # Validate dest_dir inside workspace
+        ctx.safety.resolve_workspace_path(dest_dir.strip())
+        # Case-insensitive matching on filename so '*.jpg' matches both 'photo1.jpg' and 'PHOTO2.JPG'
+        pat_parent = str(Path(pat_clean).parent).replace("\\", "/")
+        pat_name = Path(pat_clean).name
+        base_dir = ctx.safety.resolve_workspace_path("." if pat_parent in ("", ".") else pat_parent)
+        matched: list[Path] = []
+        if base_dir.exists() and base_dir.is_dir():
+            if "**" in pat_clean:
+                candidates = sorted(p for p in ws_root.glob(pat_clean) if p.is_file())
+            else:
+                candidates = sorted(
+                    p
+                    for p in base_dir.iterdir()
+                    if p.is_file() and fnmatch.fnmatch(p.name.lower(), pat_name.lower())
+                )
+            for cand in candidates:
+                ctx.safety.resolve_workspace_path(str(cand.resolve()))
+                matched.append(cand)
+        if not matched:
+            return ToolResult(
+                tool_name="move_files",
+                success=False,
+                error=f"No files matched glob_pattern {glob_pattern!r} inside workspace.",
+            )
+        dst_dir_norm = dest_dir.strip().rstrip("/\\") + "/"
+        for fp in matched:
+            raw_pairs.append((fp.relative_to(ws_root).as_posix(), dst_dir_norm))
+
+    if not raw_pairs:
+        return ToolResult(
+            tool_name="move_files",
+            success=False,
+            error="Provide either `moves` (list of {src, dst}) or `glob_pattern` + `dest_dir`.",
+        )
+
+    # Phase 1: Validate every source and destination inside workspace BEFORE mutating any file
+    planned: list[tuple[Path, Path]] = []
+    seen_targets: set[Path] = set()
+    for src_s, dst_s in raw_pairs:
+        src_path = ctx.safety.resolve_workspace_path(src_s)
+        if not src_path.exists():
+            return ToolResult(tool_name="move_files", success=False, error=f"Source not found: {src_s}")
+        dst_path = ctx.safety.resolve_workspace_path(dst_s)
+        if dst_path.is_dir() or dst_s.endswith("/") or dst_s.endswith("\\"):
+            final_dst = ctx.safety.resolve_workspace_path(
+                str((dst_path / src_path.name).relative_to(ws_root))
+            )
+        else:
+            final_dst = dst_path
+
+        if src_path.resolve() == final_dst.resolve():
+            continue
+        if (final_dst.exists() or final_dst.resolve() in seen_targets) and not overwrite:
+            norm_dst = final_dst.relative_to(ws_root).as_posix()
+            return ToolResult(
+                tool_name="move_files",
+                success=False,
+                error=(
+                    f"Destination already exists or collides in batch: '{norm_dst}' "
+                    "(pass overwrite=true to replace, or choose distinct names). No files were moved."
+                ),
+            )
+        seen_targets.add(final_dst.resolve())
+        planned.append((src_path, final_dst))
+
+    # Phase 2: Execute validated moves
+    moved_lines: list[str] = []
+    changed_files: list[str] = []
+    for src_path, final_dst in planned:
+        final_dst.parent.mkdir(parents=True, exist_ok=True)
+        src_rel = src_path.relative_to(ws_root).as_posix()
+        dst_rel = final_dst.relative_to(ws_root).as_posix()
+        shutil.move(str(src_path), str(final_dst))
+        ctx.record_file_changed(final_dst)
+        changed_files.append(dst_rel)
+        moved_lines.append(f"- '{src_rel}' -> '{dst_rel}'")
+
+    return ToolResult(
+        tool_name="move_files",
+        success=True,
+        output=f"Moved {len(moved_lines)} file(s):\n" + "\n".join(moved_lines) if moved_lines else "All files already at destination.",
+        files_changed=changed_files,
+    )
+
+
+@tool
 def copy_file(
     src: str,
     dst: str,

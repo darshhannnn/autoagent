@@ -646,3 +646,67 @@ def test_native_make_dir_move_file_copy_file_and_no_unix_rewrite(env):
     r_escape = reg.execute("move_file", {"src": "downloads_test/PHOTO2.JPG", "dst": "../escaped.jpg"}, ctx)
     assert not r_escape.success
     assert "Path traversal blocked" in r_escape.error
+
+
+def test_batch_move_files_pairs_glob_no_overwrite_and_sandbox_check(env):
+    """Batch move_files supports pair list and case-insensitive glob+dest, blocks traversal, and prevents silent overwrite."""
+    _, ws, _, _, reg, ctx, _ = env
+    dl = ws / "downloads_test"
+    dl.mkdir()
+    for name in ("a.txt", "b.txt", "photo1.jpg", "PHOTO2.JPG", "README", "script.py"):
+        (dl / name).write_text("x" + name, encoding="utf-8")
+
+    # 1. Glob mode matches both lowercase and uppercase .jpg/.JPG
+    r_glob = reg.execute(
+        "move_files",
+        {"glob_pattern": "downloads_test/*.jpg", "dest_dir": "downloads_test/images"},
+        ctx,
+    )
+    assert r_glob.success, r_glob.error
+    assert (dl / "images" / "photo1.jpg").read_text(encoding="utf-8") == "xphoto1.jpg"
+    assert (dl / "images" / "PHOTO2.JPG").read_text(encoding="utf-8") == "xPHOTO2.JPG"
+    assert not (dl / "photo1.jpg").exists() and not (dl / "PHOTO2.JPG").exists()
+
+    # 2. Pair-list mode moves remaining 4 files in ONE call
+    r_pairs = reg.execute(
+        "move_files",
+        {
+            "moves": [
+                {"src": "downloads_test/a.txt", "dst": "downloads_test/text/"},
+                {"src": "downloads_test/b.txt", "dst": "downloads_test/text/"},
+                {"src": "downloads_test/script.py", "dst": "downloads_test/code/"},
+                {"src": "downloads_test/README", "dst": "downloads_test/other/"},
+            ]
+        },
+        ctx,
+    )
+    assert r_pairs.success, r_pairs.error
+    assert (dl / "text" / "a.txt").read_text(encoding="utf-8") == "xa.txt"
+    assert (dl / "text" / "b.txt").read_text(encoding="utf-8") == "xb.txt"
+    assert (dl / "code" / "script.py").read_text(encoding="utf-8") == "xscript.py"
+    assert (dl / "other" / "README").read_text(encoding="utf-8") == "xREADME"
+
+    # 3. Atomic no-overwrite & traversal protection: if one pair collides or escapes, NO files in batch move
+    (dl / "keep1.txt").write_text("k1", encoding="utf-8")
+    (dl / "keep2.txt").write_text("k2", encoding="utf-8")
+    r_clash = reg.execute(
+        "move_files",
+        {
+            "moves": [
+                {"src": "downloads_test/keep1.txt", "dst": "downloads_test/safe/"},
+                {"src": "downloads_test/keep2.txt", "dst": "downloads_test/text/a.txt"},
+            ]
+        },
+        ctx,
+    )
+    assert not r_clash.success
+    assert "already exists" in r_clash.error
+    assert (dl / "keep1.txt").exists()  # Atomic: first file was NOT moved either!
+
+    r_esc = reg.execute(
+        "move_files",
+        {"moves": [{"src": "downloads_test/keep1.txt", "dst": "../outside.txt"}]},
+        ctx,
+    )
+    assert not r_esc.success
+    assert "Path traversal blocked" in r_esc.error
