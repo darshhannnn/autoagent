@@ -134,12 +134,14 @@ class TelegramApprovalChannel(ApprovalChannel):
         task_queue: TaskQueue | None = None,
         poll_interval: float = 2.0,
         http_client: httpx.Client | None = None,
+        api_base_url: str | None = None,
     ):
         self.bot_token = bot_token
         self.chat_id = str(chat_id)
         self.task_queue = task_queue
         self.poll_interval = poll_interval
-        self._api_base = f"https://api.telegram.org/bot{bot_token}"
+        base = (api_base_url or "https://api.telegram.org").rstrip("/")
+        self._api_base = f"{base}/bot{bot_token}"
         self._client = http_client or httpx.Client(timeout=15.0)
         self._owns_client = http_client is None
 
