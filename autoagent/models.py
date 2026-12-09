@@ -271,6 +271,47 @@ class OllamaClient:
         except Exception:
             return False
 
+    def get_ps(self) -> list[dict[str, Any]]:
+        """Query Ollama /api/ps and return loaded models with size and GPU/CPU processor split."""
+        try:
+            resp = self._client.get("/api/ps", timeout=3.0)
+            if resp.status_code != 200:
+                return []
+            data = resp.json()
+            out: list[dict[str, Any]] = []
+            for m in data.get("models") or []:
+                if not isinstance(m, dict):
+                    continue
+                name = str(m.get("name") or m.get("model") or "").strip()
+                size = int(m.get("size") or 0)
+                size_vram = int(m.get("size_vram") or 0)
+                if size > 0:
+                    gpu_pct = min(100, max(0, round(100.0 * size_vram / size)))
+                    cpu_pct = 100 - gpu_pct
+                else:
+                    gpu_pct = 100 if size_vram > 0 else 0
+                    cpu_pct = 100 - gpu_pct
+                if cpu_pct == 0 and gpu_pct == 100:
+                    proc_str = "100% GPU"
+                elif gpu_pct == 0:
+                    proc_str = "100% CPU"
+                else:
+                    proc_str = f"{cpu_pct}%/{gpu_pct}% CPU/GPU"
+                out.append(
+                    {
+                        "model": name,
+                        "size_gb": round(size / (1024**3), 2) if size else 0.0,
+                        "size_vram_gb": round(size_vram / (1024**3), 2) if size_vram else 0.0,
+                        "gpu_pct": gpu_pct,
+                        "cpu_pct": cpu_pct,
+                        "processor": proc_str,
+                        **({"context_length": m["context_length"]} if m.get("context_length") else {}),
+                    }
+                )
+            return out
+        except Exception:
+            return []
+
     def embed(self, text: str, model: str | None = None) -> list[float] | None:
         embed_model = model or self.config.ollama.embedding_model
         if not embed_model:

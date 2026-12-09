@@ -2412,3 +2412,62 @@ def test_per_task_type_time_budget_and_actionable_no_verbatim_copy_message(tmp_p
     assert "https://example.com/vram" in nv.failure_reason
     assert "edit_file" in nv.failure_reason
     assert "cuts memory usage greatly" in nv.failure_reason
+
+
+def test_ollama_ps_logged_at_task_start_with_processor_split(tmp_path: Path):
+    """Audit log captures ollama ps model, size, and GPU/CPU processor split at task start."""
+    import json
+    import httpx
+    import respx
+    from autoagent.models import OllamaClient
+
+    cfg = make_config(tmp_path, isolate_per_task=True)
+    with respx.mock:
+        respx.get("http://127.0.0.1:11434/api/ps").mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "models": [
+                        {
+                            "name": "gemma4:latest",
+                            "size": 10_000_000_000,
+                            "size_vram": 7_500_000_000,
+                            "context_length": 8192,
+                        }
+                    ]
+                },
+            )
+        )
+        client = OllamaClient(cfg)
+        try:
+            ps = client.get_ps()
+            assert len(ps) == 1
+            assert ps[0]["model"] == "gemma4:latest"
+            assert ps[0]["gpu_pct"] == 75
+            assert ps[0]["cpu_pct"] == 25
+            assert ps[0]["processor"] == "25%/75% CPU/GPU"
+
+            plan = Plan(goal="Write a.txt", success_criteria=["a.txt exists"], steps=[PlanStep(id=1, description="Write a.txt")])
+            router = ScriptedRouter(
+                cfg,
+                {
+                    "planner": [plan],
+                    "executor": [
+                        ModelResponse(model="m", tool_calls=[ToolCall(id="1", name="write_file", arguments={"path": "a.txt", "content": "hi"})], total_tokens=5),
+                        ModelResponse(model="m", content="Done.", total_tokens=5),
+                    ],
+                    "critic": [VerificationResult(passed=True, summary="ok")],
+                },
+            )
+            agent = AutonomousAgent(cfg, router=router, client=client, registry=build_default_registry(cfg, include_extended=False))
+            res = agent.run("Write a.txt", task_id="t_ollama_ps")
+            events = [
+                json.loads(line)
+                for line in (res.report_path.parent / "audit.jsonl").read_text(encoding="utf-8").splitlines()  # type: ignore[union-attr]
+                if line.strip()
+            ]
+            ps_events = [e for e in events if e.get("event") == "ollama_ps"]
+            assert any(e.get("phase") == "task_start" and e["models"][0]["processor"] == "25%/75% CPU/GPU" for e in ps_events)
+            assert any(e.get("phase") == "after_plan" for e in ps_events)
+        finally:
+            client.close()

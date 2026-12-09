@@ -398,6 +398,15 @@ class AutonomousAgent:
             }
             checkpoint_callback(state)
 
+        def _log_ollama_ps(phase: str) -> None:
+            if self.client is None or not hasattr(self.client, "get_ps"):
+                return
+            try:
+                models_ps = self.client.get_ps()
+                audit_logger.log({"event": "ollama_ps", "phase": phase, "models": models_ps})
+            except Exception:
+                pass
+
         try:
             audit_logger.log(
                 {
@@ -408,6 +417,7 @@ class AutonomousAgent:
                     **({"staged_inputs": staged_inputs} if staged_inputs else {}),
                 }
             )
+            _log_ollama_ps("task_start")
             if initial_manifest:
                 audit_logger.log(
                     {
@@ -431,6 +441,7 @@ class AutonomousAgent:
                 current_step_index = 0
                 persist_checkpoint()
                 audit_logger.log({"event": "plan_created", "plan": plan.model_dump()})
+                _log_ollama_ps("after_plan")
                 self._emit("plan_ready", {"task_id": tid, "plan": plan.model_dump()})
 
             # Outer Plan -> Act -> Observe -> Verify -> Replan loop
