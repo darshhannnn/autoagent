@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import html as html_lib
 import json
 import re
 from pathlib import Path
+from typing import Any
+from urllib.parse import parse_qs, unquote, urlparse
 
 import httpx
 import trafilatura
@@ -142,9 +145,99 @@ def extract_source_note(
     return summary, note_block
 
 
+_DDGS_BACKENDS = ("bing", "yahoo", "duckduckgo", "auto")
+_HTML_RESULT_LINK_RE = re.compile(
+    r'<a[^>]+class="[^"]*result__a[^"]*"[^>]+href="([^"]+)"[^>]*>(.*?)</a>',
+    re.IGNORECASE | re.DOTALL,
+)
+
+
+def resolve_search_result_url(raw_url: str) -> str:
+    """Resolve a search-engine result href into an absolute http(s) URL, decoding uddg redirects.
+
+    Returns empty string if the URL is an unresolvable relative path (such as '/go/v1/...').
+    """
+    if not raw_url:
+        return ""
+    cleaned = html_lib.unescape(raw_url.strip())
+    if not cleaned:
+        return ""
+
+    # Decode DuckDuckGo / redirector query parameter (`uddg=https%3A%2F%2F...`)
+    parsed = urlparse(cleaned if not cleaned.startswith("//") else "https:" + cleaned)
+    qs = parse_qs(parsed.query)
+    for key in ("uddg", "u", "url"):
+        vals = qs.get(key)
+        if vals:
+            candidate = unquote(vals[0]).strip()
+            if candidate.startswith(("http://", "https://")):
+                return candidate
+
+    if cleaned.startswith(("http://", "https://")):
+        return cleaned
+    if cleaned.startswith("//") and "." in cleaned[2:].split("/", 1)[0]:
+        return "https:" + cleaned
+    # Relative paths like '/go/v1/...' without an embedded target URL cannot be fetched directly
+    return ""
+
+
+def _query_ddgs_backend(query: str, limit: int, backend: str) -> list[dict]:
+    """Query a single ddgs text search backend."""
+    with DDGS() as ddgs:
+        try:
+            return list(ddgs.text(query, max_results=limit, backend=backend))
+        except TypeError:
+            # Compatibility if a mocked/older DDGS.text does not accept `backend`
+            if backend != _DDGS_BACKENDS[0]:
+                return []
+            return list(ddgs.text(query, max_results=limit))
+
+
+def _fallback_html_search(query: str, limit: int) -> list[dict]:
+    """Fallback search provider querying DuckDuckGo HTML endpoint and decoding uddg targets."""
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) autoagent/0.1",
+        "Accept": "text/html,application/xhtml+xml",
+    }
+    resp = httpx.get(
+        "https://html.duckduckgo.com/html/",
+        params={"q": query},
+        headers=headers,
+        follow_redirects=True,
+        timeout=15.0,
+    )
+    resp.raise_for_status()
+    out: list[dict] = []
+    for raw_href, raw_title in _HTML_RESULT_LINK_RE.findall(resp.text):
+        resolved = resolve_search_result_url(raw_href)
+        title = re.sub(r"<[^>]+>", "", html_lib.unescape(raw_title)).strip() or "(no title)"
+        out.append({"title": title, "href": resolved or raw_href, "body": ""})
+        if len(out) >= limit:
+            break
+    return out
+
+
+def _filter_and_validate_search_results(raw_results: list[dict]) -> tuple[list[dict], int, int]:
+    """Resolve URLs on raw search results; return (valid_items, resolved_count, total_count)."""
+    total = len(raw_results)
+    valid: list[dict] = []
+    for item in raw_results:
+        raw_href = str(item.get("href") or item.get("url") or "").strip()
+        resolved = resolve_search_result_url(raw_href)
+        if resolved:
+            valid.append(
+                {
+                    "title": item.get("title") or "(no title)",
+                    "href": resolved,
+                    "body": item.get("body") or item.get("snippet") or "",
+                }
+            )
+    return valid, len(valid), total
+
+
 @tool
 def web_search(query: str, max_results: int = 5, ctx: ToolContext | None = None) -> ToolResult:
-    """Search the web using DuckDuckGo and return titles, URLs, and snippets.
+    """Search the web and return titles, verified absolute URLs, and snippets.
 
     Args:
         query: Search query string.
@@ -164,30 +257,73 @@ def web_search(query: str, max_results: int = 5, ctx: ToolContext | None = None)
             )
 
     limit = max(1, min(int(max_results), 20))
-    try:
-        with DDGS() as ddgs:
-            results = list(ddgs.text(query, max_results=limit))
-    except Exception as exc:
-        return ToolResult(tool_name="web_search", success=False, error=f"DuckDuckGo search failed: {exc}")
+    backend_errors: list[str] = []
+    saw_non_absolute_majority = False
+    chosen_results: list[dict] = []
+    chosen_backend = ""
 
-    if not results:
+    providers: list[tuple[str, Any]] = [
+        (f"ddgs:{b}", lambda b=b: _query_ddgs_backend(query, limit, b)) for b in _DDGS_BACKENDS
+    ]
+    providers.append(("fallback:ddg_html", lambda: _fallback_html_search(query, limit)))
+
+    for name, fetch_fn in providers:
+        try:
+            raw = fetch_fn()
+        except Exception as exc:
+            backend_errors.append(f"{name}: {type(exc).__name__}: {exc}")
+            continue
+
+        if not raw:
+            backend_errors.append(f"{name}: no results")
+            continue
+
+        valid, abs_count, total_count = _filter_and_validate_search_results(raw)
+        non_abs = total_count - abs_count
+        if total_count > 0 and (non_abs / total_count) > 0.5:
+            saw_non_absolute_majority = True
+            backend_errors.append(
+                f"{name}: >50% non-absolute URLs ({non_abs}/{total_count} were relative/unresolvable)"
+            )
+            continue
+
+        if valid:
+            chosen_results = valid
+            chosen_backend = name
+            break
+
+    if not chosen_results:
+        if saw_non_absolute_majority:
+            return ToolResult(
+                tool_name="web_search",
+                success=False,
+                error=(
+                    "Web search backend failure: >50% of returned result URLs were not absolute http(s) URLs "
+                    f"(e.g. relative '/go/v1/' links) across available backends ({'; '.join(backend_errors[:4])})."
+                ),
+            )
+        if backend_errors and all("no results" not in e for e in backend_errors):
+            return ToolResult(
+                tool_name="web_search",
+                success=False,
+                error=f"Web search failed across all backends: {'; '.join(backend_errors[:4])}",
+            )
         return ToolResult(tool_name="web_search", success=True, output="No search results found.")
 
     lines: list[str] = []
     urls: list[str] = []
-    for idx, item in enumerate(results, start=1):
-        title = item.get("title") or "(no title)"
-        href = (item.get("href") or item.get("url") or "").strip()
-        body = item.get("body") or item.get("snippet") or ""
-        if href:
-            urls.append(href)
+    for idx, item in enumerate(chosen_results, start=1):
+        title = item["title"]
+        href = item["href"]
+        body = item["body"]
+        urls.append(href)
         lines.append(f"{idx}. {title}\n   URL: {href}\n   {body}")
 
     return ToolResult(
         tool_name="web_search",
         success=True,
         output=wrap_untrusted_web_data(f"web_search:{query}", "\n\n".join(lines)),
-        metadata={"count": len(results), "urls": urls},
+        metadata={"count": len(chosen_results), "urls": urls, "backend": chosen_backend},
     )
 
 

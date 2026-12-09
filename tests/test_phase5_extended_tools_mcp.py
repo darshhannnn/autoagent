@@ -352,3 +352,70 @@ if __name__ == "__main__":
         assert res.output == "tnegaotua"
     finally:
         mgr.close()
+
+
+def test_web_search_handles_relative_urls_uddg_redirects_fallback_and_hard_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """Fixture test: decode uddg=, fall back past >50% /go/v1/ relative URLs, and error clearly if all backends return relative links."""
+    from autoagent.tools import web as web_mod
+
+    # 1. URL resolver decodes uddg= redirects and rejects bare /go/v1/... relative paths
+    assert (
+        web_mod.resolve_search_result_url("//duckduckgo.com/l/?uddg=https%3A%2F%2Fexample.com%2Fllm-8gb&rut=abc")
+        == "https://example.com/llm-8gb"
+    )
+    assert (
+        web_mod.resolve_search_result_url("/l/?uddg=https%3A%2F%2Fsite.org%2Fguide")
+        == "https://site.org/guide"
+    )
+    assert web_mod.resolve_search_result_url("/go/v1/AUF96ZYMnbuBaxmS6AFSSmrQ2vTQPmf") == ""
+    assert web_mod.resolve_search_result_url("https://valid.example.com/page") == "https://valid.example.com/page"
+
+    # 2. Primary backend returns >50% /go/v1/ relative URLs -> automatically skips it and uses next backend!
+    calls: list[str] = []
+
+    def fake_ddgs_fallback(query: str, limit: int, backend: str):
+        calls.append(backend)
+        if backend == "bing":
+            return [
+                {"title": "Bad 1", "href": "/go/v1/AAA111", "body": "x"},
+                {"title": "Bad 2", "href": "/go/v1/BBB222", "body": "x"},
+                {"title": "Bad 3", "href": "/go/v1/CCC333", "body": "x"},
+                {"title": "Ok 1", "href": "https://only-one.example.com", "body": "x"},
+            ]
+        return [
+            {"title": "Redirected", "href": "/l/?uddg=https%3A%2F%2Fdecoded.example.com%2Fa", "body": "snippet a"},
+            {"title": "Direct", "href": "https://direct.example.com/b", "body": "snippet b"},
+        ]
+
+    monkeypatch.setattr(web_mod, "_query_ddgs_backend", fake_ddgs_fallback)
+    monkeypatch.setattr(web_mod, "_fallback_html_search", lambda q, l: [])
+
+    ctx = make_ctx(tmp_path)
+    reg = build_default_registry()
+    res = reg.execute("web_search", {"query": "local llm 8gb"}, ctx)
+    assert res.success, res.error
+    assert calls[:2] == ["bing", "yahoo"]
+    assert res.metadata["urls"] == ["https://decoded.example.com/a", "https://direct.example.com/b"]
+    assert "/go/v1/" not in res.output
+
+    # 3. ALL backends (including HTML fallback) return >50% relative /go/v1/ URLs -> hard error (not silent starvation!)
+    monkeypatch.setattr(
+        web_mod,
+        "_query_ddgs_backend",
+        lambda q, l, b: [
+            {"title": "Rel 1", "href": "/go/v1/XXX1", "body": "x"},
+            {"title": "Rel 2", "href": "/go/v1/XXX2", "body": "x"},
+            {"title": "Rel 3", "href": "/go/v1/XXX3", "body": "x"},
+        ],
+    )
+    monkeypatch.setattr(
+        web_mod,
+        "_fallback_html_search",
+        lambda q, l: [{"title": "Rel FB", "href": "/go/v1/YYY", "body": "x"}],
+    )
+    res_err = reg.execute("web_search", {"query": "another query"}, ctx)
+    assert not res_err.success
+    assert ">50%" in res_err.error
+    assert "not absolute" in res_err.error.lower()
