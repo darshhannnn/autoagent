@@ -461,6 +461,7 @@ def main() -> int:
     )
     parser.add_argument("--runs", "-n", type=int, default=3, help="Number of runs per (ref, task) cell (default: 3)")
     parser.add_argument("--output", type=Path, default=REPO_ROOT / "data" / "regress_results.json", help="JSON output path")
+    parser.add_argument("--resume", action="store_true", help="Resume from existing --output JSON, skipping completed (ref, task, run_index) cells")
     parser.add_argument("--keep-runs", action="store_true", help="Keep isolated run workspaces/reports under data/regress_runs/")
     args = parser.parse_args()
 
@@ -468,15 +469,39 @@ def main() -> int:
 
     run_root = REPO_ROOT / "data" / "regress_runs" / time.strftime("%Y%m%d_%H%M%S")
     run_root.mkdir(parents=True, exist_ok=True)
-    wt_parent = Path(tempfile.mkdtemp(prefix="autoagent_regress_wt_"))
+    # Keep detached worktrees under repo data/ rather than C:\Windows\Temp so OS temp cleanup never deletes them mid-run
+    wt_parent = REPO_ROOT / "data" / "_regress_worktrees" / time.strftime("%Y%m%d_%H%M%S")
+    wt_parent.mkdir(parents=True, exist_ok=True)
+
     all_results: list[dict[str, Any]] = []
+    completed_keys: set[tuple[str, str, int]] = set()
+    if args.resume and args.output.exists():
+        try:
+            prev = json.loads(args.output.read_text(encoding="utf-8"))
+            for row in prev.get("results") or []:
+                if row.get("status") != "crash":
+                    all_results.append(row)
+                    completed_keys.add((str(row["ref"]), str(row["task"]), int(row.get("run_index", 1))))
+            print(f"Resuming with {len(completed_keys)} previously completed run(s) from {args.output}", flush=True)
+        except Exception as exc:
+            print(f"Warning: could not resume from {args.output}: {exc}", flush=True)
     n_runs = max(1, int(args.runs))
 
     try:
         for ref in args.refs:
+            needed = [
+                (task_name, run_idx)
+                for task_name in args.tasks
+                for run_idx in range(1, n_runs + 1)
+                if (ref, task_name, run_idx) not in completed_keys
+            ]
+            if not needed:
+                print(f"\n=== Skipping ref '{ref}' (all {len(args.tasks) * n_runs} runs already completed) ===", flush=True)
+                continue
             safe_ref = re.sub(r"[^a-zA-Z0-9._-]+", "_", ref)
             wt_dir = wt_parent / safe_ref
             print(f"\n=== Preparing git worktree for ref '{ref}' at {wt_dir} ===", flush=True)
+            subprocess.run(["git", "worktree", "prune"], cwd=str(REPO_ROOT), capture_output=True, text=True)
             subprocess.run(
                 ["git", "worktree", "add", "--detach", str(wt_dir), ref],
                 cwd=str(REPO_ROOT),
@@ -493,27 +518,27 @@ def main() -> int:
                     text=True,
                 ).stdout.strip()
                 print(f"Ref '{ref}' resolved to commit {commit_sha}", flush=True)
-                for task_name in args.tasks:
-                    for run_idx in range(1, n_runs + 1):
-                        print(f"  -> Running [{ref} ({commit_sha})] task='{task_name}' run {run_idx}/{n_runs} ...", flush=True)
-                        res = run_single_task_in_worktree(ref, wt_dir, task_name, run_root, run_index=run_idx)
-                        res["commit"] = commit_sha
-                        all_results.append(res)
-                        print(
-                            f"     DONE: status={res['status']} gt={'PASS' if res['ground_truth_pass'] else 'FAIL'} "
-                            f"steps={res['steps']} replans={res['replans']} active={res['active_s']}s "
-                            f"tokens={res['tokens']} ({res['ground_truth_detail']})",
-                            flush=True,
-                        )
-                        # Persist incremental results after every run so partial progress is never lost
-                        args.output.parent.mkdir(parents=True, exist_ok=True)
-                        args.output.write_text(
-                            json.dumps(
-                                {"refs": args.refs, "tasks": args.tasks, "runs": n_runs, "results": all_results},
-                                indent=2,
-                            ),
-                            encoding="utf-8",
-                        )
+                for task_name, run_idx in needed:
+                    print(f"  -> Running [{ref} ({commit_sha})] task='{task_name}' run {run_idx}/{n_runs} ...", flush=True)
+                    res = run_single_task_in_worktree(ref, wt_dir, task_name, run_root, run_index=run_idx)
+                    res["commit"] = commit_sha
+                    all_results.append(res)
+                    completed_keys.add((ref, task_name, run_idx))
+                    print(
+                        f"     DONE: status={res['status']} gt={'PASS' if res['ground_truth_pass'] else 'FAIL'} "
+                        f"steps={res['steps']} replans={res['replans']} active={res['active_s']}s "
+                        f"tokens={res['tokens']} ({res['ground_truth_detail']})",
+                        flush=True,
+                    )
+                    # Persist incremental results after every run so partial progress is never lost
+                    args.output.parent.mkdir(parents=True, exist_ok=True)
+                    args.output.write_text(
+                        json.dumps(
+                            {"refs": args.refs, "tasks": args.tasks, "runs": n_runs, "results": all_results},
+                            indent=2,
+                        ),
+                        encoding="utf-8",
+                    )
             finally:
                 subprocess.run(
                     ["git", "worktree", "remove", "--force", str(wt_dir)],
